@@ -1,0 +1,15 @@
+THIRD-PARTY ATTRIBUTION & NOTICE
+
+`usdtapi` is an independent, clean-room Rust implementation inspired by the
+Iranian USDT market quality-filtering concepts (median + MAD outlier filtering,
+10x Rial/Toman unit-error detection, and multi-market Iranian aggregation)
+pioneered by `tetherify` (https://github.com/mohamadkhoshnava/tetherify),
+licensed under the MIT License.
+
+No source files from `tetherify` were copied verbatim; all Rust code,
+algorithms, API contracts, connectors, and documentation in this repository
+were written from scratch.
+
+Disclaimer:
+`usdtapi` provides informational market data aggregation only and does not
+constitute financial, trading, or investment advice.
