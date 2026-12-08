@@ -1,0 +1,7 @@
+[env]
+# Guarantee pure cc/gcc compilation of non-FIPS aws-lc-sys without requiring CMake or Clang
+AWS_LC_SYS_CMAKE_BUILDER = "0"
+
+[build]
+# Keep parallel build memory footprint safe on 4 GiB VPS instances
+jobs = 2
