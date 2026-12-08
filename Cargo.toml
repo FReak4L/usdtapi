@@ -1,0 +1,60 @@
+[package]
+name = "usdtapi"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Ultra-lean, high-performance Rust financial market & Iranian USDT aggregation REST/SSE API"
+license = "MIT"
+repository = "https://github.com/FReak4L/usdtapi"
+readme = "README.md"
+keywords = ["usdt", "iran", "finance", "api", "axum"]
+categories = ["web-programming::http-server", "api-bindings"]
+
+[dependencies]
+axum = { version = "0.8.9", default-features = false, features = ["json", "query", "http1", "http2", "tokio", "matched-path"] }
+futures-core = "0.3.34"
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "json", "gzip", "http2"] }
+rusqlite = { version = "0.43.0", features = ["bundled"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+subtle = "2.6.1"
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
+tower-http = { version = "0.6.11", features = ["cors", "compression-gzip", "limit", "trace", "catch-panic", "request-id", "timeout"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt", "json"] }
+
+[dev-dependencies]
+tower = { version = "0.5", default-features = false, features = ["util"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+must_use_candidate = "allow"
+cast_precision_loss = "allow"
+cast_possible_truncation = "allow"
+cast_sign_loss = "allow"
+cast_possible_wrap = "allow"
+too_many_lines = "allow"
+struct_excessive_bools = "allow"
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"

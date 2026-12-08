@@ -1,0 +1,55 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  AWS_LC_SYS_CMAKE_BUILDER: "0"
+  CARGO_BUILD_JOBS: "2"
+
+jobs:
+  check-and-test:
+    name: Format, Clippy (Pedantic), & Test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy (pedantic, deny warnings)
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run unit, integration, and OpenAPI contract tests
+        run: cargo test --all-targets
+
+  supply-chain-and-secrets:
+    name: Supply Chain (cargo-deny) & Secrets (gitleaks)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: cargo-deny license, ban & advisory audit
+        uses: EmbarkStudios/cargo-deny-action@v2
+
+      - name: Gitleaks secret scan
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
