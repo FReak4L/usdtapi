@@ -2,23 +2,84 @@
 //! with compile-time hard `min..=max` security bounds.
 
 use std::collections::BTreeMap;
+#[cfg(feature = "server")]
 use std::fmt;
+#[cfg(feature = "server")]
 use std::net::{IpAddr, SocketAddr};
 
 use serde::{Deserialize, Serialize};
 
 use crate::domain::SourceId;
 use crate::jalali::normalize_exchange_slug;
-use crate::poller::{PollerSettings, SourceSchedule};
+#[cfg(feature = "server")]
+use crate::poller::PollerSettings;
 use crate::quality::QualityParams;
+
+/// Per-source polling parameters controlled at runtime.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SourceSchedule {
+    pub enabled: bool,
+    pub poll_interval_sec: u64,
+    pub timeout_ms: u64,
+}
+
+impl Default for SourceSchedule {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            poll_interval_sec: 60,
+            timeout_ms: 6_000,
+        }
+    }
+}
+
+impl SourceSchedule {
+    /// Build the default schedule for a built-in [`SourceId`] from `SOURCE_SPECS`.
+    pub const fn default_for(id: SourceId) -> Self {
+        Self {
+            enabled: true,
+            poll_interval_sec: id.default_poll_sec(),
+            timeout_ms: id.default_timeout_ms(),
+        }
+    }
+}
 
 /// Minimum required length (in bytes) for `USDTAPI_ADMIN_API_KEY` and `USDTAPI_METRICS_TOKEN`.
 pub const MIN_ADMIN_KEY_LEN: usize = 32;
+
+/// Resolve the HTTP listen socket address from optional `USDTAPI_BIND_ADDR` and `PaaS` `PORT` values.
+///
+/// Precedence:
+/// 1. Explicit `USDTAPI_BIND_ADDR` (strictly parsed as `SocketAddr`).
+/// 2. Cloud Run / `PaaS` `PORT` when set to a valid `u16` in `1..=65535` (`0.0.0.0:<PORT>`).
+/// 3. Safe loopback default (`127.0.0.1:8080`).
+#[cfg(feature = "server")]
+pub fn resolve_bind_addr(
+    bind_env: Option<&str>,
+    port_env: Option<&str>,
+) -> Result<SocketAddr, String> {
+    if let Some(raw) = bind_env.map(str::trim).filter(|s| !s.is_empty()) {
+        return raw
+            .parse::<SocketAddr>()
+            .map_err(|e| format!("invalid USDTAPI_BIND_ADDR '{raw}': {e}"));
+    }
+
+    if let Some(port_raw) = port_env.map(str::trim).filter(|s| !s.is_empty())
+        && let Ok(port) = port_raw.parse::<u16>()
+        && port > 0
+    {
+        return Ok(SocketAddr::from(([0, 0, 0, 0], port)));
+    }
+
+    Ok(SocketAddr::from(([127, 0, 0, 1], 8080)))
+}
 
 /// Static process-level configuration read exclusively from environment variables at startup.
 ///
 /// Security-sensitive transport settings (`bind_addr`, `admin_api_key`, `upstream_proxy_url`)
 /// are intentionally immutable at runtime and redacted in [`fmt::Debug`].
+#[cfg(feature = "server")]
 #[derive(Clone)]
 pub struct EnvConfig {
     pub bind_addr: SocketAddr,
@@ -32,6 +93,7 @@ pub struct EnvConfig {
     pub cors_origins: String,
 }
 
+#[cfg(feature = "server")]
 impl fmt::Debug for EnvConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("EnvConfig")
@@ -60,17 +122,16 @@ impl fmt::Debug for EnvConfig {
     }
 }
 
+#[cfg(feature = "server")]
 impl EnvConfig {
     /// Load startup configuration from process environment variables with fail-closed defaults.
     ///
     /// Fails fast if `USDTAPI_ADMIN_API_KEY` or `USDTAPI_METRICS_TOKEN` is set non-empty
     /// but shorter than 32 bytes.
     pub fn from_env() -> Result<Self, String> {
-        let bind_raw =
-            std::env::var("USDTAPI_BIND_ADDR").unwrap_or_else(|_| "127.0.0.1:8080".to_owned());
-        let bind_addr: SocketAddr = bind_raw
-            .parse()
-            .map_err(|e| format!("invalid USDTAPI_BIND_ADDR '{bind_raw}': {e}"))?;
+        let bind_env = std::env::var("USDTAPI_BIND_ADDR").ok();
+        let port_env = std::env::var("PORT").ok();
+        let bind_addr = resolve_bind_addr(bind_env.as_deref(), port_env.as_deref())?;
 
         let db_path =
             std::env::var("USDTAPI_DB_PATH").unwrap_or_else(|_| "./data/usdtapi.db".to_owned());
@@ -313,6 +374,7 @@ impl RuntimeConfig {
             .cloned()
             .collect();
         for key in unknown_keys {
+            #[cfg(feature = "server")]
             tracing::warn!(
                 source = %key,
                 "stripping unknown legacy source key from persisted runtime_config"
@@ -336,6 +398,7 @@ impl RuntimeConfig {
     }
 
     /// Convert into [`PollerSettings`] consumed by the background poller tasks.
+    #[cfg(feature = "server")]
     pub fn to_poller_settings(&self) -> PollerSettings {
         let mut map = std::collections::HashMap::with_capacity(SourceId::ALL.len());
         for id in SourceId::ALL {
@@ -948,5 +1011,31 @@ mod tests {
             ..Default::default()
         });
         assert!(res.is_err());
+    }
+
+    #[cfg(feature = "server")]
+    #[test]
+    fn resolve_bind_addr_honors_explicit_bind_port_fallback_and_loopback_default() {
+        assert_eq!(
+            resolve_bind_addr(None, Some("9090")),
+            Ok(SocketAddr::from(([0, 0, 0, 0], 9090)))
+        );
+        assert_eq!(
+            resolve_bind_addr(None, None),
+            Ok(SocketAddr::from(([127, 0, 0, 1], 8080)))
+        );
+        assert_eq!(
+            resolve_bind_addr(Some("127.0.0.1:3000"), Some("9090")),
+            Ok(SocketAddr::from(([127, 0, 0, 1], 3000)))
+        );
+        assert_eq!(
+            resolve_bind_addr(None, Some("0")),
+            Ok(SocketAddr::from(([127, 0, 0, 1], 8080)))
+        );
+        assert_eq!(
+            resolve_bind_addr(None, Some("not-a-port")),
+            Ok(SocketAddr::from(([127, 0, 0, 1], 8080)))
+        );
+        assert!(resolve_bind_addr(Some("not-an-addr"), Some("9090")).is_err());
     }
 }
