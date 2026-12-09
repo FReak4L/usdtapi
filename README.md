@@ -197,9 +197,10 @@ export USDTAPI_WEBHOOK_SECRET="$(openssl rand -hex 32)"
 cargo run --release --locked
 ```
 
-### Production Deployment (Fly.io, Docker & `systemd`)
+### Production & Serverless Deployment (Fly.io, Cloud Run, AWS Lambda, Vercel, Docker & `systemd`)
 
-Production multi-stage `Dockerfile`, `docker-compose.yml`, Fly.io `fly.toml` (`~$2.09/mo` Free Plan profile), hardened `systemd` unit, Caddy/Nginx SSE reverse proxy configs, SQLite online backups, and Prometheus alert rules are documented in **[`docs/DEPLOYMENT.md`](./docs/DEPLOYMENT.md)**.
+- **Always-on VPS, Docker, `systemd` & Fly.io:** See [`docs/DEPLOYMENT.md`](./docs/DEPLOYMENT.md) (`~$2.09/mo` Fly.io profile, Caddy/Nginx SSE, SQLite backups, Prometheus alerts).
+- **Isolated Serverless Adapters (`serverless/`):** Zero-bloat standalone packages for **[Google Cloud Run](./serverless/cloud-run/README.md)** (`0` LOC Rust, 80-concurrency SSE), **[AWS Lambda](./serverless/aws-lambda/README.md)** (`lambda_http 1.3.2`, Function URLs), and **[Vercel Rust](./serverless/vercel/README.md)** (`vercel_runtime 2.4.1`, Fluid Compute) — see [`serverless/README.md`](./serverless/README.md).
 
 ### Verify Your Running Instance
 
@@ -269,6 +270,7 @@ Every response includes `X-API-Version: 1` and `X-Request-Id`. All **34 routes**
 | [`docs/ALGORITHMS.md`](./docs/ALGORITHMS.md) | Mathematical derivations for all 10 validator stages, weighted MAD, $\ln(P_i/M)$, HMAC-SHA256, Hinnant/Borkowski calendars, and Big-O complexity tables |
 | [`docs/CONFIGURATION.md`](./docs/CONFIGURATION.md) | Complete startup ENV and hot-reload Runtime Config reference with compile-time `min..=max` safety bounds |
 | [`docs/DEPLOYMENT.md`](./docs/DEPLOYMENT.md) | Production deployment & SRE runbook: Fly.io (`fly.toml`), Docker/Compose, `systemd`, Caddy/Nginx SSE, SQLite backups, HMAC verification & Prometheus alerts |
+| [`serverless/README.md`](./serverless/README.md) | Isolated serverless adapters & manifests: Google Cloud Run, AWS Lambda (`lambda_http`), and Vercel Rust (`vercel_runtime`) |
 | [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md) | System topology, per-domain immutable snapshot architecture, circuit breaker state machine, and ADRs |
 | [`docs/ERRORS.md`](./docs/ERRORS.md) | Exhaustive **RFC 9457** error catalog (`14` typed `ErrorCode` variants, causes, JSON payloads & retry policies) |
 | [`SECURITY.md`](./SECURITY.md) | Threat model, fail-closed auth invariants, anti-SSRF rules, supply-chain policy, and vulnerability disclosure |
