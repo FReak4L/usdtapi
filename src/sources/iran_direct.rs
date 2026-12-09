@@ -304,7 +304,7 @@ struct OmpMarket {
     last_price: Option<String>,
     max_price: Option<String>,
     min_price: Option<String>,
-    day_change_percent: Option<String>,
+    day_change_percent: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -376,10 +376,11 @@ pub fn parse_ompfinex_json(
         bid_toman: 0,
         high_toman: parse_price(item.max_price.as_deref()).filter(|&v| v > 0),
         low_toman: parse_price(item.min_price.as_deref()).filter(|&v| v > 0),
-        change_24h_pct: item
-            .day_change_percent
-            .as_deref()
-            .and_then(|s| s.parse::<f64>().ok()),
+        change_24h_pct: item.day_change_percent.as_ref().and_then(|v| match v {
+            serde_json::Value::Number(n) => n.as_f64(),
+            serde_json::Value::String(s) => s.parse::<f64>().ok(),
+            _ => None,
+        }),
         quoted_at_unix: Some(now_unix),
         url: "https://ompfinex.com/markets/usdt-irr".to_owned(),
     }])
@@ -453,13 +454,14 @@ mod tests {
 
     #[test]
     fn ompfinex_irr_guard_converts_rials_to_tomans() {
-        let json = r#"{"data":[{"base_currency":{"id":"USDT"},"quote_currency":{"id":"IRR","name":"تومان"},"last_price":"2985400","max_price":"2990000","min_price":"0","day_change_percent":"-0.4"}]}"#;
+        let json = r#"{"data":[{"base_currency":{"id":"USDT"},"quote_currency":{"id":"IRR","name":"تومان"},"last_price":"2985400","max_price":"2990000","min_price":"0","day_change_percent":1.01}]}"#;
         let quotes = parse_ompfinex_json(json, 1_796_760_000);
         assert!(quotes.is_ok());
         if let Ok(q) = quotes {
             assert_eq!(q[0].ask_toman, 298_540);
             assert_eq!(q[0].high_toman, Some(299_000));
             assert_eq!(q[0].low_toman, None);
+            assert_eq!(q[0].change_24h_pct, Some(1.01));
         }
     }
 }
