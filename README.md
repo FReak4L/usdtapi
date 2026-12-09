@@ -1,6 +1,12 @@
 <div align="center">
 
-# usdtapi
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/brand/logo-wordmark-dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset="./docs/assets/brand/logo-wordmark-light.svg" />
+  <img alt="usdtapi — Minimal Flat Brand Wordmark" src="./docs/assets/brand/logo-wordmark-dark.svg" width="280" />
+</picture>
+
+<br />
 
 **Ultra-lean, security-hardened Rust financial market aggregation REST & SSE API for Iranian USDT/IRT exchanges, cryptocurrencies, gold/coins, and forex.**
 
@@ -11,7 +17,7 @@
 [![Unsafe Forbidden](https://img.shields.io/badge/unsafe-forbid-brightgreen.svg)](./Cargo.toml)
 [![Direct Crates](https://img.shields.io/badge/direct%20crates-12-informational.svg)](./Cargo.toml)
 
-[Quickstart](#quickstart) • [Capabilities](#capabilities--live-coverage) • [Architecture](#architecture) • [API Reference](#api-endpoint-map) • [Configuration & Security](#configuration--security-posture) • [Documentation](#documentation-index)
+[Quickstart](#quickstart) • [Capabilities](#capabilities--live-coverage) • [Visual Showcase](#visual-showcase) • [Architecture](#architecture) • [API Reference](#api-endpoint-map) • [Documentation](#documentation-index)
 
 </div>
 
@@ -59,7 +65,47 @@ Measured directly on the stripped `--release --locked` Linux `x86_64` binary wit
 
 ---
 
+## Visual Showcase
+
+Every screenshot below was captured directly from a live `v0.3.0` release instance (`14/14` live upstreams, `109` live assets, secrets redacted).
+
+![Live 11 Tier-1 Direct Iranian Exchanges](./docs/assets/screenshots/04-exchanges-11-tier1.png)
+
+<details>
+<summary><strong>Explore All Live Screenshots (Scalar OpenAPI 3.1, 10-Stage Validators, Arbitrage, 109 Assets, SSE/HMAC &amp; Ops)</strong></summary>
+
+#### Interactive OpenAPI 3.1 Reference (`/docs` — Live Scalar UI)
+![Scalar OpenAPI 3.1 Overview](./docs/assets/screenshots/01-scalar-docs-overview.png)
+![Scalar Endpoint Explorer](./docs/assets/screenshots/02-scalar-docs-endpoint.png)
+
+#### Live USDT Summary &amp; HTTP Caching / IETF RateLimit Headers (`/api/v1/usdt`)
+![Live USDT Summary and Headers](./docs/assets/screenshots/03-usdt-summary-headers.png)
+
+#### 10-Stage Composable Validator Pipeline (`/api/v1/usdt/validators`)
+![10-Stage Validator Pipeline](./docs/assets/screenshots/05-validators-10-stages.png)
+
+#### Live Net-of-Fee Cross-Exchange Arbitrage Scanner (`/api/v1/usdt/arbitrage`)
+![Live Arbitrage Scanner](./docs/assets/screenshots/06-arbitrage-scanner.png)
+
+#### 109-Asset Catalog &amp; Atomic Batch Converter (`/api/v1/assets` &amp; `POST /api/v1/convert/batch`)
+![109 Assets and Batch Converter](./docs/assets/screenshots/07-assets-109-and-batch-convert.png)
+
+#### Smart SSE Real-Time Stream &amp; Pure-Rust HMAC-SHA256 Alert Webhooks
+![Smart SSE and HMAC Webhooks](./docs/assets/screenshots/08-smart-sse-and-hmac-webhook.png)
+
+#### Operations Telemetry: 14 Live Connectors, Circuit Breakers &amp; Prometheus `/metrics`
+![Ops Sources and Prometheus Metrics](./docs/assets/screenshots/09-ops-sources-and-metrics.png)
+
+</details>
+
+---
+
 ## Architecture
+
+![usdtapi v0.3.0 Flat System Architecture](./docs/assets/screenshots/10-architecture-flat-diagram.png)
+
+<details>
+<summary><strong>View Mermaid Text Diagram</strong></summary>
 
 ```mermaid
 flowchart LR
@@ -79,6 +125,8 @@ flowchart LR
     WM -->|"Crossed Only"| DB[("SQLite WAL Single-Writer<br/>samples · daily · alerts · config_audit")]
     DB -->|"HMAC-SHA256 + Anti-SSRF"| WH["Bounded Webhook Dispatcher"]
 ```
+
+</details>
 
 ---
 
