@@ -205,6 +205,8 @@ pub enum QuorumTier {
     Full,
     /// Quorum met via fresh Tier-1 direct Iranian exchanges (even if TGJU is stale/frozen).
     Tier1Only,
+    /// Quorum met exclusively via Tier-2 aggregator quotes (no Tier-1 direct online).
+    Tier2Only,
     /// Fewer than `min_trusted` healthy exchanges available.
     Degraded,
 }
@@ -213,7 +215,7 @@ impl QuorumTier {
     pub const fn as_header_str(self) -> &'static str {
         match self {
             Self::Full => "ok",
-            Self::Tier1Only => "partial",
+            Self::Tier1Only | Self::Tier2Only => "partial",
             Self::Degraded => "degraded",
         }
     }
@@ -447,6 +449,8 @@ pub struct PriceSample {
 
 /// Parse a decimal USD string (e.g. `"47258.84000000"`) into exact micro-USD (`i64`)
 /// without intermediate floating-point inaccuracy.
+///
+/// Strictly rejects scientific notation, double signs, empty dots, or trailing junk.
 pub fn parse_micro_usd(raw: &str) -> Option<i64> {
     let s = raw.trim();
     if s.is_empty() {
@@ -456,10 +460,18 @@ pub fn parse_micro_usd(raw: &str) -> Option<i64> {
         Some(rest) => (true, rest),
         None => (false, s.strip_prefix('+').unwrap_or(s)),
     };
+    if body.is_empty() || body.starts_with(['+', '-']) {
+        return None;
+    }
     let mut parts = body.split('.');
     let whole_str = parts.next()?;
     let frac_str = parts.next().unwrap_or("");
-    if parts.next().is_some() {
+    if parts.next().is_some() || (whole_str.is_empty() && frac_str.is_empty()) {
+        return None;
+    }
+    if !whole_str.bytes().all(|b| b.is_ascii_digit())
+        || !frac_str.bytes().all(|b| b.is_ascii_digit())
+    {
         return None;
     }
 
@@ -472,35 +484,38 @@ pub fn parse_micro_usd(raw: &str) -> Option<i64> {
     let mut frac_micro: i64 = 0;
     let mut scale: i64 = 100_000;
     for b in frac_str.bytes().take(6) {
-        if !b.is_ascii_digit() {
-            return None;
-        }
         frac_micro += i64::from(b - b'0') * scale;
         scale /= 10;
     }
     // Half-up rounding on 7th decimal digit if present
     if let Some(&seventh) = frac_str.as_bytes().get(6)
-        && seventh.is_ascii_digit()
         && seventh >= b'5'
     {
         frac_micro += 1;
     }
 
     let total = whole.checked_mul(1_000_000)?.checked_add(frac_micro)?;
-    Some(if neg { -total } else { total })
+    Some(if neg { total.checked_neg()? } else { total })
+}
+
+/// Overflow-safe half-up integer division by 10 for positive Rial values.
+pub const fn div10_half_up(rial: i64) -> i64 {
+    (rial / 10) + if (rial % 10) >= 5 { 1 } else { 0 }
 }
 
 /// Parse a numeric price string (may contain commas or decimal `.00`) in Rials into exact Toman `i64`
-/// using integer division with half-up rounding (`(rial + 5) / 10`).
+/// using overflow-safe half-up integer division.
 pub fn parse_rial_str_to_toman(raw: &str) -> Option<i64> {
     let rial = parse_whole_int_str(raw)?;
     if rial <= 0 {
         return None;
     }
-    Some((rial + 5) / 10)
+    Some(div10_half_up(rial))
 }
 
 /// Parse a numeric Toman string (may contain commas, Persian digits, or `.0000` suffix) into exact `i64`.
+///
+/// Strictly rejects scientific notation, multiple dots, and non-digit junk.
 pub fn parse_whole_int_str(raw: &str) -> Option<i64> {
     let en = crate::jalali::to_ascii_digits(raw);
     let cleaned: String = en
@@ -511,20 +526,36 @@ pub fn parse_whole_int_str(raw: &str) -> Option<i64> {
     if cleaned.is_empty() {
         return None;
     }
-    let integer_part = cleaned.split('.').next().unwrap_or("");
-    if integer_part.is_empty() {
+    let (neg, body) = match cleaned.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, cleaned.strip_prefix('+').unwrap_or(&cleaned)),
+    };
+    if body.is_empty() || body.starts_with(['+', '-']) {
         return None;
     }
-    let val: i64 = integer_part.parse().ok()?;
-    // Half-up rounding if fractional digit >= 5
-    if let Some(frac) = cleaned.split('.').nth(1)
+    let mut parts = body.split('.');
+    let integer_part = parts.next()?;
+    let frac_part = parts.next();
+    if parts.next().is_some() || integer_part.is_empty() {
+        return None;
+    }
+    if !integer_part.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if let Some(frac) = frac_part
+        && !frac.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+
+    let mut mag: i64 = integer_part.parse().ok()?;
+    if let Some(frac) = frac_part
         && let Some(&first) = frac.as_bytes().first()
-        && first.is_ascii_digit()
         && first >= b'5'
     {
-        return val.checked_add(1);
+        mag = mag.checked_add(1)?;
     }
-    Some(val)
+    if neg { mag.checked_neg() } else { Some(mag) }
 }
 
 #[cfg(test)]
