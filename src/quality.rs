@@ -28,6 +28,7 @@ pub const MODIFIED_Z_SCALE: f64 = 0.674_489_750_196_081_7;
 
 /// Runtime-tunable quality parameters with compile-time safety bounds enforced in `config.rs`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct QualityParams {
     pub dev_tolerance_pct: f64,
     pub mad_multiplier: f64,

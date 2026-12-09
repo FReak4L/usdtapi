@@ -13,7 +13,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use reqwest::Client;
-use tokio::sync::{Mutex, RwLock, Semaphore, broadcast, watch};
+use tokio::sync::{Mutex, Semaphore, broadcast, watch};
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
@@ -75,14 +75,14 @@ async fn run() -> Result<(), String> {
         event_tx.clone(),
         poller_settings_rx,
     ));
-    let config_lock = Arc::new(RwLock::new(runtime_cfg));
+    let (config_tx, config_rx) = watch::channel(Arc::new(runtime_cfg));
     let metrics = Arc::new(MetricsRegistry::new());
 
     let poller_handle = tokio::spawn(poller.clone().run_loop(shutdown_rx.clone()));
     let maintenance_handle = tokio::spawn(run_maintenance_loop(
         store.clone(),
         snapshot_rx.clone(),
-        config_lock.clone(),
+        config_rx.clone(),
         metrics.clone(),
         webhook_client,
         shutdown_rx.clone(),
@@ -95,7 +95,8 @@ async fn run() -> Result<(), String> {
         snapshot_rx,
         event_tx,
         shutdown_rx,
-        config: config_lock,
+        config_rx,
+        config_tx,
         config_write_lock: Arc::new(Mutex::new(())),
         poller_settings_tx,
         rate_limiter: Arc::new(RateLimiter::new()),
@@ -123,7 +124,7 @@ async fn run() -> Result<(), String> {
 async fn run_maintenance_loop(
     store: Store,
     mut snapshot_rx: watch::Receiver<Arc<MarketSnapshot>>,
-    config: Arc<RwLock<usdtapi::config::RuntimeConfig>>,
+    config_rx: watch::Receiver<Arc<usdtapi::config::RuntimeConfig>>,
     metrics: Arc<MetricsRegistry>,
     webhook_client: Client,
     mut shutdown: watch::Receiver<bool>,
@@ -144,7 +145,7 @@ async fn run_maintenance_loop(
                     && usdt.stats.quorum_ok
                 {
                     let now = now_unix_secs();
-                    let interval_sec = (config.read().await.storage.snapshot_interval_min as i64) * 60;
+                    let interval_sec = (config_rx.borrow().storage.snapshot_interval_min as i64) * 60;
                     if now.saturating_sub(last_sample_unix) >= interval_sec {
                         if let Err(err) = store.record_sample(now, usdt.stats.clone()).await {
                             error!(error = %err, "failed to persist intraday sample");
@@ -189,7 +190,7 @@ async fn run_maintenance_loop(
                 }
             }
             _ = hourly.tick() => {
-                let retention_days = config.read().await.storage.retention_days;
+                let retention_days = config_rx.borrow().storage.retention_days;
                 match store.prune_and_checkpoint(retention_days).await {
                     Ok(pruned) => info!(pruned, retention_days, "hourly retention prune and WAL checkpoint complete"),
                     Err(err) => error!(error = %err, "hourly WAL checkpoint failed"),

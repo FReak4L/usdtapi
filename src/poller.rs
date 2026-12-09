@@ -30,10 +30,32 @@ use crate::sources::{ConditionalFetch, SourcePayload, fetch_source};
 
 /// Per-source polling parameters controlled at runtime.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SourceSchedule {
     pub enabled: bool,
     pub poll_interval_sec: u64,
     pub timeout_ms: u64,
+}
+
+impl Default for SourceSchedule {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            poll_interval_sec: 60,
+            timeout_ms: 6_000,
+        }
+    }
+}
+
+impl SourceSchedule {
+    /// Build the default schedule for a built-in [`SourceId`] from `SOURCE_SPECS`.
+    pub const fn default_for(id: SourceId) -> Self {
+        Self {
+            enabled: true,
+            poll_interval_sec: id.default_poll_sec(),
+            timeout_ms: id.default_timeout_ms(),
+        }
+    }
 }
 
 /// Snapshot of runtime poller settings consumed by the background loop.
@@ -46,21 +68,9 @@ pub struct PollerSettings {
 
 impl Default for PollerSettings {
     fn default() -> Self {
-        let mut sources = HashMap::new();
+        let mut sources = HashMap::with_capacity(SourceId::ALL.len());
         for id in SourceId::ALL {
-            let poll_interval_sec = match id {
-                SourceId::Nobitex | SourceId::Wallex | SourceId::Bitpin | SourceId::Ompfinex => 30,
-                SourceId::BinanceVision => 60,
-                SourceId::TgjuUsdt | SourceId::TgjuMarket => 120,
-            };
-            sources.insert(
-                id,
-                SourceSchedule {
-                    enabled: true,
-                    poll_interval_sec,
-                    timeout_ms: 6_000,
-                },
-            );
+            sources.insert(id, SourceSchedule::default_for(id));
         }
         Self {
             quality: QualityParams::default(),
@@ -272,11 +282,14 @@ pub struct MarketPoller {
 #[derive(Debug)]
 struct PollerInner {
     version: u64,
+    usdt_version: u64,
+    crypto_version: u64,
+    tgju_version: u64,
     sources: HashMap<SourceId, SourceState>,
-    last_good_usdt: Option<crate::domain::UsdtSnapshot>,
-    last_good_gold: Vec<TgjuAsset>,
-    last_good_fiat: Vec<TgjuAsset>,
-    last_good_crypto: Vec<CryptoAsset>,
+    last_good_usdt: Option<Arc<crate::domain::UsdtSnapshot>>,
+    last_good_gold: Arc<[TgjuAsset]>,
+    last_good_fiat: Arc<[TgjuAsset]>,
+    last_good_crypto: Arc<[CryptoAsset]>,
 }
 
 impl PollerInner {
@@ -305,13 +318,16 @@ impl PollerInner {
     fn recompute_crypto_tomans(&mut self) {
         if let Some(ref usdt) = self.last_good_usdt
             && usdt.stats.median_toman > 0
+            && !self.last_good_crypto.is_empty()
         {
             let m = usdt.stats.median_toman;
-            for c in &mut self.last_good_crypto {
+            let mut updated: Vec<CryptoAsset> = self.last_good_crypto.to_vec();
+            for c in &mut updated {
                 c.price_toman =
                     ((i128::from(c.price_micro_usd) * i128::from(m) + 500_000) / 1_000_000) as i64;
                 c.price_rial = c.price_toman.saturating_mul(10);
             }
+            self.last_good_crypto = Arc::from(updated);
         }
     }
 
@@ -331,14 +347,17 @@ impl PollerInner {
 
         let snap = Arc::new(MarketSnapshot {
             version: self.version,
+            usdt_version: self.usdt_version,
+            crypto_version: self.crypto_version,
+            tgju_version: self.tgju_version,
             fetched_at_unix: now_unix,
             fetched_at_utc: format_rfc3339_utc(now_unix),
             fetched_at_jalali: format_jalali_tehran(now_unix),
             usdt: self.last_good_usdt.clone(),
-            crypto: self.last_good_crypto.clone(),
-            gold: self.last_good_gold.clone(),
-            fiat: self.last_good_fiat.clone(),
-            sources: sources_health,
+            crypto: Arc::clone(&self.last_good_crypto),
+            gold: Arc::clone(&self.last_good_gold),
+            fiat: Arc::clone(&self.last_good_fiat),
+            sources: Arc::from(sources_health),
         });
 
         let ev = MarketStreamEvent {
@@ -376,11 +395,14 @@ impl MarketPoller {
             settings_rx,
             inner: Mutex::new(PollerInner {
                 version: 0,
+                usdt_version: 0,
+                crypto_version: 0,
+                tgju_version: 0,
                 sources,
                 last_good_usdt: None,
-                last_good_gold: Vec::new(),
-                last_good_fiat: Vec::new(),
-                last_good_crypto: Vec::new(),
+                last_good_gold: Arc::from([]),
+                last_good_fiat: Arc::from([]),
+                last_good_crypto: Arc::from([]),
             }),
             manual_in_flight: AtomicBool::new(false),
             last_manual_poll_unix: AtomicI64::new(0),
@@ -468,7 +490,8 @@ impl MarketPoller {
             }
 
             let mut any_usdt_updated = false;
-            let mut any_market_updated = false;
+            let mut any_tgju_updated = false;
+            let mut any_crypto_updated = false;
 
             for (id, latency_ms, res) in results {
                 let Some(st) = inner.sources.get_mut(&id) else {
@@ -505,12 +528,12 @@ impl MarketPoller {
                             st.etag = etag;
                         }
                         if !gold.is_empty() {
-                            inner.last_good_gold = gold;
+                            inner.last_good_gold = Arc::from(gold);
                         }
                         if !fiat.is_empty() {
-                            inner.last_good_fiat = fiat;
+                            inner.last_good_fiat = Arc::from(fiat);
                         }
-                        any_market_updated = true;
+                        any_tgju_updated = true;
                         debug!(source = %id, latency_ms, "tgju markets updated");
                     }
                     Ok(SourcePayload::CryptoAssets(crypto)) => {
@@ -518,8 +541,8 @@ impl MarketPoller {
                         st.last_success_unix = Some(finish_now);
                         st.last_error = None;
                         st.last_quote_count = crypto.len();
-                        inner.last_good_crypto = crypto;
-                        any_market_updated = true;
+                        inner.last_good_crypto = Arc::from(crypto);
+                        any_crypto_updated = true;
                         debug!(source = %id, latency_ms, "binance vision updated");
                     }
                     Err(err) => {
@@ -547,7 +570,7 @@ impl MarketPoller {
                 );
 
                 if evaluated.stats.quorum_ok || inner.last_good_usdt.is_none() {
-                    inner.last_good_usdt = Some(evaluated);
+                    inner.last_good_usdt = Some(Arc::new(evaluated));
                 } else {
                     warn!(
                         trusted = evaluated.stats.trusted_count,
@@ -557,8 +580,20 @@ impl MarketPoller {
                 }
             }
 
-            if any_usdt_updated || any_market_updated {
-                inner.recompute_crypto_tomans();
+            if any_usdt_updated {
+                inner.usdt_version = inner.usdt_version.saturating_add(1);
+            }
+            if any_tgju_updated {
+                inner.tgju_version = inner.tgju_version.saturating_add(1);
+            }
+            if any_crypto_updated {
+                inner.crypto_version = inner.crypto_version.saturating_add(1);
+            }
+
+            if any_usdt_updated || any_tgju_updated || any_crypto_updated {
+                if any_usdt_updated || any_crypto_updated {
+                    inner.recompute_crypto_tomans();
+                }
                 inner.version = inner.version.saturating_add(1);
                 Some(inner.build_snapshot(&settings, finish_now))
             } else {
@@ -593,7 +628,7 @@ impl MarketPoller {
                 let evaluated = evaluate_usdt_quotes(combined_quotes, &settings.quality, now, prev);
                 // Enforce the exact same LKG invariant as poll_due!
                 if evaluated.stats.quorum_ok || inner.last_good_usdt.is_none() {
-                    inner.last_good_usdt = Some(evaluated);
+                    inner.last_good_usdt = Some(Arc::new(evaluated));
                 } else {
                     warn!(
                         trusted = evaluated.stats.trusted_count,
@@ -603,6 +638,7 @@ impl MarketPoller {
                 }
             }
             inner.recompute_crypto_tomans();
+            inner.usdt_version = inner.usdt_version.saturating_add(1);
             inner.version = inner.version.saturating_add(1);
             inner.build_snapshot(&settings, now)
         };

@@ -128,6 +128,96 @@ pub async fn read_bounded_text(
     })
 }
 
+/// Outcome of a unified HTTP text fetch with optional `ETag` and bounded body cap.
+#[derive(Debug, Clone)]
+pub enum HttpTextOutcome {
+    NotModified,
+    Ok { body: String, etag: Option<String> },
+}
+
+/// Unified HTTP GET runner for declarative connectors:
+/// - Applies `Accept` + optional `If-None-Match` (`304 Not Modified`).
+/// - Performs 1 short backoff retry on transient `502`/`503`/`504` responses while
+///   strictly honoring the total `timeout` budget.
+/// - Enforces [`read_bounded_text`] byte cap to defeat decompression bombs.
+pub async fn fetch_text_with_retry(
+    client: &Client,
+    source_id: SourceId,
+    url: &str,
+    accept: &str,
+    etag: Option<&str>,
+    timeout: Duration,
+    max_bytes: usize,
+) -> Result<HttpTextOutcome, SourceError> {
+    let deadline = tokio::time::Instant::now() + timeout;
+
+    for attempt in 0..2u8 {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(SourceError::Transport {
+                source_id,
+                message: "timeout budget exhausted".to_owned(),
+            });
+        }
+
+        let mut req = client
+            .get(url)
+            .header(reqwest::header::ACCEPT, accept)
+            .timeout(remaining);
+        if let Some(tag) = etag {
+            req = req.header(reqwest::header::IF_NONE_MATCH, tag);
+        }
+
+        let res = match req.send().await {
+            Ok(r) => r,
+            Err(e) => {
+                if attempt == 0 && e.is_connect() {
+                    let pause = Duration::from_millis(200);
+                    if deadline.saturating_duration_since(tokio::time::Instant::now()) > pause {
+                        tokio::time::sleep(pause).await;
+                        continue;
+                    }
+                }
+                return Err(SourceError::Transport {
+                    source_id,
+                    message: e.to_string(),
+                });
+            }
+        };
+
+        let status = res.status().as_u16();
+        if status == 304 {
+            return Ok(HttpTextOutcome::NotModified);
+        }
+        if matches!(status, 502..=504) && attempt == 0 {
+            let pause = Duration::from_millis(250);
+            if deadline.saturating_duration_since(tokio::time::Instant::now()) > pause {
+                tokio::time::sleep(pause).await;
+                continue;
+            }
+        }
+        if !res.status().is_success() {
+            return Err(SourceError::HttpStatus { source_id, status });
+        }
+
+        let next_etag = res
+            .headers()
+            .get(reqwest::header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .map(ToOwned::to_owned);
+        let body = read_bounded_text(res, source_id, max_bytes).await?;
+        return Ok(HttpTextOutcome::Ok {
+            body,
+            etag: next_etag,
+        });
+    }
+
+    Err(SourceError::Transport {
+        source_id,
+        message: "retry attempts exhausted".to_owned(),
+    })
+}
+
 /// Dispatch a fetch for any built-in allowlisted [`SourceId`].
 pub async fn fetch_source(
     client: &Client,

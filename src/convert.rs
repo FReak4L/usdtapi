@@ -273,10 +273,11 @@ fn round_unit_rate(val: f64, target_asset: &str) -> f64 {
 mod tests {
     use super::*;
     use crate::domain::{AssetCategory, CryptoAsset, QuorumTier, TgjuAsset, UsdtSnapshot};
+    use std::sync::Arc;
 
     fn sample_snapshot() -> MarketSnapshot {
         let mut snap = MarketSnapshot::empty(1_796_760_000);
-        snap.usdt = Some(UsdtSnapshot {
+        snap.usdt = Some(Arc::new(UsdtSnapshot {
             fetched_at_unix: 1_796_760_000,
             fetched_at_utc: "2026-12-08T20:00:00Z".to_owned(),
             fetched_at_jalali: "1405/09/17 - 23:30".to_owned(),
@@ -309,8 +310,8 @@ mod tests {
             trusted: Vec::new(),
             excluded: Vec::new(),
             bad_bids: Vec::new(),
-        });
-        snap.crypto.push(CryptoAsset {
+        }));
+        snap.crypto = Arc::from([CryptoAsset {
             symbol: "BTC".to_owned(),
             name: "Bitcoin".to_owned(),
             name_fa: "بیت‌کوین".to_owned(),
@@ -321,8 +322,8 @@ mod tests {
             change_24h_pct: 1.5,
             high_24h_usd: 51_000.0,
             low_24h_usd: 49_000.0,
-        });
-        snap.gold.push(TgjuAsset {
+        }]);
+        snap.gold = Arc::from([TgjuAsset {
             key: "geram18".to_owned(),
             symbol: "GERAM18".to_owned(),
             name_en: "18K Gold Gram".to_owned(),
@@ -334,7 +335,7 @@ mod tests {
             change_val: 0,
             change_pct: 0.0,
             updated_time: "19:00".to_owned(),
-        });
+        }]);
         snap
     }
 

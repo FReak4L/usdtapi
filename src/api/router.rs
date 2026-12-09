@@ -240,7 +240,7 @@ async fn rate_limit_and_metrics_middleware(
             .map(|ci| ci.0.ip());
         let client_ip = extract_client_ip(peer, req.headers(), &state.env.trusted_proxies);
         let (rpm, burst) = {
-            let cfg = state.config.read().await;
+            let cfg = state.config_rx.borrow();
             (cfg.http.rate_limit_rpm, cfg.http.rate_limit_burst)
         };
         let d = state.rate_limiter.check(client_ip, rpm, burst);

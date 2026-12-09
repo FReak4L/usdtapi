@@ -479,7 +479,8 @@ fn db_load_or_seed_config(conn: &mut Connection) -> Result<RuntimeConfig, Storag
         )
         .optional()?;
     if let Some(json) = raw {
-        let parsed: RuntimeConfig = serde_json::from_str(&json)?;
+        let parsed: RuntimeConfig =
+            serde_json::from_str::<RuntimeConfig>(&json)?.migrate_from_persisted();
         if parsed.validate().is_ok() {
             Ok(parsed)
         } else {
@@ -561,7 +562,8 @@ fn db_rollback_config(
         return Err(StorageError::NotFound);
     };
 
-    let mut prev_cfg: RuntimeConfig = serde_json::from_str(&json)?;
+    let mut prev_cfg: RuntimeConfig =
+        serde_json::from_str::<RuntimeConfig>(&json)?.migrate_from_persisted();
     prev_cfg.version = (cur_ver as u64).saturating_add(1);
 
     let patch_json = format!(r#"{{"rollback_to_version":{rolled_from}}}"#);
@@ -1044,6 +1046,88 @@ mod tests {
                 assert_eq!(rows[0].sample_count, 3);
             }
             store.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn sqlite_loads_and_rolls_back_golden_v020_config_json() {
+        // Exact v0.2.0 schema JSON (no schema_version, missing newer sources, plus a removed legacy source).
+        let golden_v020_json = r#"{
+            "version": 2,
+            "quality": {
+                "dev_tolerance_pct": 3.2,
+                "mad_multiplier": 3.5,
+                "max_band_pct": 12.0,
+                "max_stale_minutes": 360,
+                "stale_warn_minutes": 90,
+                "max_future_skew_minutes": 15,
+                "max_spread_pct": 5.0,
+                "min_trusted": 3,
+                "blocklist": ["پول نو"],
+                "allowlist": []
+            },
+            "sources": {
+                "nobitex": { "enabled": true, "poll_interval_sec": 45, "timeout_ms": 5000 },
+                "legacy_removed_exchange": { "enabled": true, "poll_interval_sec": 30, "timeout_ms": 5000 }
+            },
+            "storage": { "snapshot_interval_min": 20, "retention_days": 90 },
+            "http": {
+                "cache_max_age_sec": 15,
+                "stale_while_revalidate_sec": 60,
+                "max_fresh_age_sec": 180,
+                "rate_limit_rpm": 120,
+                "rate_limit_burst": 30,
+                "max_sse_clients": 500,
+                "manual_poll_cooldown_sec": 10,
+                "default_currency_unit": "IRT",
+                "digest_hour": 21
+            }
+        }"#;
+
+        let conn_res = Connection::open_in_memory();
+        assert!(conn_res.is_ok());
+        if let Ok(mut conn) = conn_res {
+            assert!(configure_and_migrate(&conn).is_ok());
+            assert!(
+                conn.execute(
+                    "INSERT INTO runtime_config (version, config_json, saved_at_unix) VALUES (2, ?1, 1796760000)",
+                    params![golden_v020_json],
+                )
+                .is_ok()
+            );
+
+            let loaded_res = db_load_or_seed_config(&mut conn);
+            assert!(loaded_res.is_ok());
+            if let Ok(loaded) = loaded_res {
+                assert_eq!(
+                    loaded.schema_version,
+                    crate::config::CURRENT_CONFIG_SCHEMA_VERSION
+                );
+                assert!((loaded.quality.dev_tolerance_pct - 3.2).abs() < 1e-9);
+                assert_eq!(loaded.sources["nobitex"].poll_interval_sec, 45);
+                assert!(!loaded.sources.contains_key("legacy_removed_exchange"));
+                for id in crate::domain::SourceId::ALL {
+                    assert!(
+                        loaded.sources.contains_key(id.as_str()),
+                        "missing backfilled source {}",
+                        id.as_str()
+                    );
+                }
+
+                // Save v3 then verify rollback to golden v2 succeeds cleanly.
+                let mut v3 = loaded.clone();
+                v3.version = 3;
+                v3.quality.dev_tolerance_pct = 4.0;
+                assert!(db_save_config(&mut conn, v3, "patch", "test", "{}").is_ok());
+
+                let rolled_res = db_rollback_config(&mut conn, "test", Some(2));
+                assert!(rolled_res.is_ok());
+                if let Ok(rolled) = rolled_res {
+                    assert_eq!(rolled.version, 4);
+                    assert!((rolled.quality.dev_tolerance_pct - 3.2).abs() < 1e-9);
+                    assert!(!rolled.sources.contains_key("legacy_removed_exchange"));
+                }
+            }
         }
     }
 }
