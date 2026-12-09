@@ -1,61 +1,34 @@
-//! Multi-market upstream feeds:
+//! Multi-market upstream feeds driven by [`crate::catalog`]:
 //! - `call.tgju.org/ajax.json` with conditional `If-None-Match` (`ETag -> 304 Not Modified`)
-//!   for 8 Gold/Coin assets + 7 Forex currencies (100% parity with `tetherify`).
-//! - `data-api.binance.vision/api/v3/ticker/24hr` for 9 major cryptocurrencies
-//!   (bypassing `api.binance.com` HTTP 451 geo-blocks).
+//!   for **31 Gold/Coin/Silver/Melted/Bubble assets + 36 Fiat currencies** (plus runtime watchlist),
+//!   with exact per-asset lot divisors (`price_jpy` ÷ 1000; `IQD`/`AMD`/`KRW` ÷ 10) and
+//!   `price_micro_toman` sub-Toman precision.
+//! - `data-api.binance.vision/api/v3/ticker/24hr` for **40 live verified `TRADING` cryptocurrencies**
+//!   chunked into `<= 20` symbols per gzip request (**weight 2 per chunk = 4 total instead of 40**),
+//!   with strict `BREAK`/stale ticker rejection (`now_ms - closeTime > 15 min` or `quoteVolume <= 0`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use reqwest::Client;
 use serde::Deserialize;
 
-use crate::domain::{
-    AssetCategory, CryptoAsset, SourceId, TgjuAsset, parse_micro_usd, parse_rial_str_to_toman,
-};
+use crate::catalog::{CRYPTO_CATALOG, FIAT_CATALOG, GOLD_CATALOG};
+use crate::config::AssetsRuntimeConfig;
+use crate::domain::{AssetCategory, CryptoAsset, SourceId, TgjuAsset, parse_micro_usd};
 use crate::jalali::to_ascii_digits;
-use crate::sources::{ConditionalFetch, MAX_UPSTREAM_JSON_BYTES, SourceError, read_bounded_text};
+use crate::sources::{
+    ConditionalFetch, HttpTextOutcome, MAX_UPSTREAM_JSON_BYTES, SourceError, fetch_text_with_retry,
+};
 
 const TGJU_AJAX_URL: &str = "https://call.tgju.org/ajax.json";
-const BINANCE_VISION_URL: &str = "https://data-api.binance.vision/api/v3/ticker/24hr?symbols=%5B%22BTCUSDT%22,%22ETHUSDT%22,%22TONUSDT%22,%22SOLUSDT%22,%22DOGEUSDT%22,%22TRXUSDT%22,%22BNBUSDT%22,%22XRPUSDT%22,%22ADAUSDT%22%5D";
+const BINANCE_VISION_BASE: &str = "https://data-api.binance.vision/api/v3/ticker/24hr";
 
-const GOLD_DEFS: [(&str, &str, &str, &str, bool); 8] = [
-    ("geram18", "GERAM18", "18K Gold Gram", "طلای ۱۸ عیار", true),
-    ("mesghal", "MESGHAL", "Gold Mesghal", "مثقال طلا", true),
-    ("ons", "ONS", "Global Gold Ounce", "انس طلا (جهانی)", false),
-    ("sekee", "SEKEE", "Emami Coin", "سکه امامی", true),
-    ("sekeb", "SEKEB", "Bahar Azadi Coin", "سکه بهار آزادی", true),
-    ("nim", "NIM", "Half Coin", "نیم سکه", true),
-    ("rob", "ROB", "Quarter Coin", "ربع سکه", true),
-    ("gerami", "GERAMI", "Gram Coin", "سکه گرمی", true),
-];
+/// Maximum Binance symbols per request to stay in the low `weight = 2` tier (`<= 20` vs `40` at 21+).
+pub const BINANCE_CHUNK_SIZE: usize = 20;
 
-const FIAT_DEFS: [(&str, &str, &str, &str); 7] = [
-    (
-        "price_dollar_rl",
-        "USD",
-        "US Dollar (Free Market)",
-        "دلار آمریکا (آزاد)",
-    ),
-    ("price_eur", "EUR", "Euro", "یورو اروپا"),
-    ("price_aed", "AED", "UAE Dirham", "درهم امارات"),
-    ("price_gbp", "GBP", "British Pound", "پوند انگلیس"),
-    ("price_cad", "CAD", "Canadian Dollar", "دلار کانادا"),
-    ("price_aud", "AUD", "Australian Dollar", "دلار استرالیا"),
-    ("price_try", "TRY", "Turkish Lira", "لیر ترکیه"),
-];
-
-const CRYPTO_DEFS: [(&str, &str, &str, &str); 9] = [
-    ("BTCUSDT", "BTC", "Bitcoin", "بیت‌کوین"),
-    ("ETHUSDT", "ETH", "Ethereum", "اتریوم"),
-    ("TONUSDT", "TON", "Toncoin", "تون‌کوین"),
-    ("SOLUSDT", "SOL", "Solana", "سولانا"),
-    ("DOGEUSDT", "DOGE", "Dogecoin", "دوج‌کوین"),
-    ("TRXUSDT", "TRX", "TRON", "ترون"),
-    ("BNBUSDT", "BNB", "BNB", "بایننس‌کوین"),
-    ("XRPUSDT", "XRP", "XRP", "ریپل"),
-    ("ADAUSDT", "ADA", "Cardano", "کاردانو"),
-];
+/// Reject Binance tickers whose `closeTime` is older than 15 minutes (catches halted `BREAK` pairs).
+const BINANCE_MAX_STALE_MS: i64 = 15 * 60 * 1_000;
 
 #[derive(Debug, Deserialize)]
 struct TgjuAjaxPayload {
@@ -71,54 +44,43 @@ struct TgjuAjaxItem {
     t: Option<String>,
 }
 
-/// Fetch TGJU Gold/Coin + Forex snapshot using conditional `If-None-Match` (`304 Not Modified`).
+/// Fetch TGJU Gold/Coin/Silver/Bubble + Forex snapshot using conditional `If-None-Match` (`304`).
 pub async fn fetch_tgju_markets(
     client: &Client,
     timeout: Duration,
     etag: Option<&str>,
+    assets_cfg: &AssetsRuntimeConfig,
 ) -> Result<ConditionalFetch<(Vec<TgjuAsset>, Vec<TgjuAsset>)>, SourceError> {
-    let mut req = client
-        .get(TGJU_AJAX_URL)
-        .timeout(timeout)
-        .header("Accept", "application/json");
-    if let Some(tag) = etag {
-        req = req.header("If-None-Match", tag);
+    let outcome = fetch_text_with_retry(
+        client,
+        SourceId::TgjuMarket,
+        TGJU_AJAX_URL,
+        "application/json",
+        etag,
+        timeout,
+        MAX_UPSTREAM_JSON_BYTES,
+    )
+    .await?;
+
+    match outcome {
+        HttpTextOutcome::NotModified => Ok(ConditionalFetch::NotModified),
+        HttpTextOutcome::Ok { body, etag: next } => {
+            let data = parse_tgju_ajax_json_with_config(&body, assets_cfg)?;
+            Ok(ConditionalFetch::Modified { data, etag: next })
+        }
     }
-
-    let res = req.send().await.map_err(|e| SourceError::Transport {
-        source_id: SourceId::TgjuMarket,
-        message: e.to_string(),
-    })?;
-
-    if res.status().as_u16() == 304 {
-        return Ok(ConditionalFetch::NotModified);
-    }
-
-    let status = res.status().as_u16();
-    if !res.status().is_success() {
-        return Err(SourceError::HttpStatus {
-            source_id: SourceId::TgjuMarket,
-            status,
-        });
-    }
-
-    let new_etag = res
-        .headers()
-        .get("etag")
-        .and_then(|v| v.to_str().ok())
-        .map(ToOwned::to_owned);
-
-    let body = read_bounded_text(res, SourceId::TgjuMarket, MAX_UPSTREAM_JSON_BYTES).await?;
-
-    let data = parse_tgju_ajax_json(&body)?;
-    Ok(ConditionalFetch::Modified {
-        data,
-        etag: new_etag,
-    })
 }
 
-/// Pure deterministic parser for `call.tgju.org/ajax.json`.
+/// Pure deterministic parser for `call.tgju.org/ajax.json` using default catalog settings.
 pub fn parse_tgju_ajax_json(body: &str) -> Result<(Vec<TgjuAsset>, Vec<TgjuAsset>), SourceError> {
+    parse_tgju_ajax_json_with_config(body, &AssetsRuntimeConfig::default())
+}
+
+/// Pure deterministic parser for `call.tgju.org/ajax.json` honoring runtime watchlist overrides.
+pub fn parse_tgju_ajax_json_with_config(
+    body: &str,
+    assets_cfg: &AssetsRuntimeConfig,
+) -> Result<(Vec<TgjuAsset>, Vec<TgjuAsset>), SourceError> {
     let payload: TgjuAjaxPayload = serde_json::from_str(body).map_err(|e| SourceError::Parse {
         source_id: SourceId::TgjuMarket,
         message: e.to_string(),
@@ -128,16 +90,26 @@ pub fn parse_tgju_ajax_json(body: &str) -> Result<(Vec<TgjuAsset>, Vec<TgjuAsset
         source_id: SourceId::TgjuMarket,
     })?;
 
-    let mut gold = Vec::with_capacity(GOLD_DEFS.len());
-    for (key, sym, name_en, name_fa, is_toman) in GOLD_DEFS {
-        if let Some(raw) = current.get(key)
+    let disabled: HashSet<String> = assets_cfg
+        .disabled
+        .iter()
+        .map(|s| s.trim().to_ascii_uppercase())
+        .collect();
+
+    let mut gold = Vec::with_capacity(GOLD_CATALOG.len());
+    for spec in GOLD_CATALOG {
+        if disabled.contains(spec.symbol) {
+            continue;
+        }
+        if let Some(raw) = current.get(spec.key)
             && let Some(asset) = build_tgju_asset(
-                key,
-                sym,
-                name_en,
-                name_fa,
-                AssetCategory::Gold,
-                is_toman,
+                spec.key,
+                spec.symbol,
+                spec.name_en,
+                spec.name_fa,
+                spec.category,
+                spec.rial_per_unit_divisor,
+                spec.unit_multiplier,
                 raw,
             )
         {
@@ -145,13 +117,64 @@ pub fn parse_tgju_ajax_json(body: &str) -> Result<(Vec<TgjuAsset>, Vec<TgjuAsset
         }
     }
 
-    let mut fiat = Vec::with_capacity(FIAT_DEFS.len());
-    for (key, sym, name_en, name_fa) in FIAT_DEFS {
-        if let Some(raw) = current.get(key)
-            && let Some(asset) =
-                build_tgju_asset(key, sym, name_en, name_fa, AssetCategory::Fiat, true, raw)
+    let mut fiat = Vec::with_capacity(FIAT_CATALOG.len());
+    for spec in FIAT_CATALOG {
+        if disabled.contains(spec.symbol) {
+            continue;
+        }
+        if let Some(raw) = current.get(spec.key)
+            && let Some(asset) = build_tgju_asset(
+                spec.key,
+                spec.symbol,
+                spec.name_en,
+                spec.name_fa,
+                spec.category,
+                spec.rial_per_unit_divisor,
+                spec.unit_multiplier,
+                raw,
+            )
         {
             fiat.push(asset);
+        }
+    }
+
+    // Apply optional runtime custom TGJU watchlist entries (zero SSRF: reads from same ajax.json).
+    for custom in &assets_cfg.custom_tgju {
+        let sym = custom.symbol.trim().to_ascii_uppercase();
+        if sym.is_empty() || disabled.contains(&sym) {
+            continue;
+        }
+        if let Some(raw) = current.get(custom.key.as_str()) {
+            let cat = match custom.category.to_ascii_lowercase().as_str() {
+                "gold" => AssetCategory::Gold,
+                "coin" => AssetCategory::Coin,
+                _ => AssetCategory::Fiat,
+            };
+            let divisor = if custom.unit_divisor == 0 {
+                None
+            } else {
+                Some(custom.unit_divisor)
+            };
+            let mult = if custom.unit_divisor >= 10 {
+                (custom.unit_divisor / 10).max(1) as u32
+            } else {
+                1
+            };
+            if let Some(asset) = build_tgju_asset(
+                &custom.key,
+                &sym,
+                &custom.name_en,
+                &custom.name_fa,
+                cat,
+                divisor,
+                mult,
+                raw,
+            ) {
+                match cat {
+                    AssetCategory::Fiat => fiat.push(asset),
+                    AssetCategory::Gold | AssetCategory::Coin => gold.push(asset),
+                }
+            }
         }
     }
 
@@ -164,13 +187,37 @@ pub fn parse_tgju_ajax_json(body: &str) -> Result<(Vec<TgjuAsset>, Vec<TgjuAsset
     Ok((gold, fiat))
 }
 
+/// Convert a raw TGJU Rial string (possibly with commas, whitespace, or decimals) into
+/// exact micro-Toman (`toman * 1_000_000`) normalized by `rial_per_unit_divisor`
+/// (`10` for standard 1-unit keys; `1000` for 100-unit keys like `price_jpy`).
+pub fn parse_rial_str_to_micro_toman(raw: &str, rial_per_unit_divisor: i64) -> Option<i64> {
+    if rial_per_unit_divisor <= 0 {
+        return None;
+    }
+    let clean = to_ascii_digits(raw).replace(',', "");
+    let trimmed = clean.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // Re-use exact decimal micro parser (`micro_rial = rial * 1_000_000`), then divide by divisor!
+    let micro_rial = parse_micro_usd(trimmed)?;
+    if micro_rial <= 0 {
+        return None;
+    }
+    let div = i128::from(rial_per_unit_divisor);
+    let micro_toman = (i128::from(micro_rial) + div / 2) / div;
+    i64::try_from(micro_toman).ok().filter(|&v| v > 0)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_tgju_asset(
     key: &str,
     symbol: &str,
     name_en: &str,
     name_fa: &str,
     category: AssetCategory,
-    is_toman: bool,
+    rial_per_unit_divisor: Option<i64>,
+    unit_multiplier: u32,
     raw: &TgjuAjaxItem,
 ) -> Option<TgjuAsset> {
     let dir = match raw.dt.as_deref() {
@@ -189,32 +236,34 @@ fn build_tgju_asset(
         pct_abs * dir
     };
 
-    let (price_toman, price_rial, price_usd, change_val) = if is_toman {
-        let p = raw
-            .p
-            .as_deref()
-            .and_then(parse_rial_str_to_toman)
-            .filter(|&v| v > 0)?;
-        let d = raw
-            .d
-            .as_deref()
-            .and_then(parse_rial_str_to_toman)
-            .unwrap_or(0)
-            .saturating_mul(dir_i64);
-        (Some(p), Some(p.saturating_mul(10)), None, d)
-    } else {
-        let usd = raw
-            .p
-            .as_deref()
-            .and_then(parse_comma_f64)
-            .filter(|&v| v > 0.0)?;
-        let d = raw
-            .d
-            .as_deref()
-            .and_then(parse_comma_f64)
-            .map_or(0, |v| (v.abs().round() as i64).saturating_mul(dir_i64));
-        (None, None, Some(usd), d)
-    };
+    let (price_toman, price_micro_toman, price_rial, price_usd, change_val) =
+        if let Some(div) = rial_per_unit_divisor {
+            let micro_t = raw
+                .p
+                .as_deref()
+                .and_then(|s| parse_rial_str_to_micro_toman(s, div))?;
+            let toman = ((i128::from(micro_t) + 500_000) / 1_000_000) as i64;
+            let rial = ((i128::from(micro_t) * 10 + 500_000) / 1_000_000) as i64;
+            let d_toman = raw
+                .d
+                .as_deref()
+                .and_then(|s| parse_rial_str_to_micro_toman(s, div))
+                .map_or(0, |dm| ((i128::from(dm) + 500_000) / 1_000_000) as i64)
+                .saturating_mul(dir_i64);
+            (Some(toman), Some(micro_t), Some(rial), None, d_toman)
+        } else {
+            let usd = raw
+                .p
+                .as_deref()
+                .and_then(parse_comma_f64)
+                .filter(|&v| v > 0.0)?;
+            let d = raw
+                .d
+                .as_deref()
+                .and_then(parse_comma_f64)
+                .map_or(0, |v| (v.abs().round() as i64).saturating_mul(dir_i64));
+            (None, None, None, Some(usd), d)
+        };
 
     Some(TgjuAsset {
         key: key.to_owned(),
@@ -223,8 +272,10 @@ fn build_tgju_asset(
         name_fa: name_fa.to_owned(),
         category,
         price_toman,
+        price_micro_toman,
         price_rial,
         price_usd,
+        unit_multiplier,
         change_val,
         change_pct: (change_pct * 100.0).round() / 100.0,
         updated_time: raw.t.clone().unwrap_or_default(),
@@ -237,7 +288,7 @@ fn parse_comma_f64(raw: &str) -> Option<f64> {
 }
 
 // ---------------------------------------------------------------------------
-// Binance Vision (`data-api.binance.vision`)
+// Binance Vision (`data-api.binance.vision`) — 2×20 Chunked Weight-4 Batches
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Deserialize)]
@@ -248,36 +299,126 @@ struct BinanceTicker {
     price_change_percent: String,
     high_price: String,
     low_price: String,
+    #[serde(default)]
+    quote_volume: Option<String>,
+    #[serde(default)]
+    close_time: Option<i64>,
 }
 
-/// Fetch 9 major crypto pairs from `data-api.binance.vision` (no US VPS HTTP 451 geo-block).
+/// Build percent-encoded `data-api.binance.vision` URLs chunked into `<= 20` symbols each
+/// so every chunk uses Binance weight `2` instead of `40` (10x rate-limit efficiency).
+pub fn build_binance_chunk_urls(pairs: &[String]) -> Vec<String> {
+    pairs
+        .chunks(BINANCE_CHUNK_SIZE)
+        .filter(|chunk| !chunk.is_empty())
+        .map(|chunk| {
+            let mut url = String::with_capacity(BINANCE_VISION_BASE.len() + chunk.len() * 16 + 16);
+            url.push_str(BINANCE_VISION_BASE);
+            url.push_str("?symbols=%5B");
+            for (idx, pair) in chunk.iter().enumerate() {
+                if idx > 0 {
+                    url.push(',');
+                }
+                url.push_str("%22");
+                url.push_str(pair);
+                url.push_str("%22");
+            }
+            url.push_str("%5D");
+            url
+        })
+        .collect()
+}
+
+/// Fetch all enabled Binance Vision crypto pairs in parallel `<= 20`-symbol chunks.
 pub async fn fetch_binance_vision(
     client: &Client,
     timeout: Duration,
     usdt_median_toman: i64,
+    now_unix: i64,
+    assets_cfg: &AssetsRuntimeConfig,
 ) -> Result<Vec<CryptoAsset>, SourceError> {
-    let res = client
-        .get(BINANCE_VISION_URL)
-        .timeout(timeout)
-        .header("Accept", "application/json")
-        .send()
-        .await
-        .map_err(|e| SourceError::Transport {
-            source_id: SourceId::BinanceVision,
-            message: e.to_string(),
-        })?;
+    let disabled: HashSet<String> = assets_cfg
+        .disabled
+        .iter()
+        .map(|s| s.trim().to_ascii_uppercase())
+        .collect();
 
-    let status = res.status().as_u16();
-    if !res.status().is_success() {
-        return Err(SourceError::HttpStatus {
+    let mut pairs: Vec<String> = CRYPTO_CATALOG
+        .iter()
+        .filter(|c| !disabled.contains(c.symbol))
+        .filter_map(|c| c.binance_pair.map(ToOwned::to_owned))
+        .collect();
+
+    for custom in &assets_cfg.custom_crypto {
+        let sym = custom.symbol.trim().to_ascii_uppercase();
+        if sym.is_empty() || disabled.contains(&sym) {
+            continue;
+        }
+        let pair = format!("{sym}USDT");
+        if !pairs.contains(&pair) {
+            pairs.push(pair);
+        }
+    }
+
+    let urls = build_binance_chunk_urls(&pairs);
+    if urls.is_empty() {
+        return Err(SourceError::Empty {
             source_id: SourceId::BinanceVision,
-            status,
         });
     }
 
-    let body = read_bounded_text(res, SourceId::BinanceVision, MAX_UPSTREAM_JSON_BYTES).await?;
+    let mut set = tokio::task::JoinSet::new();
+    for url in urls {
+        let c = client.clone();
+        set.spawn(async move {
+            fetch_text_with_retry(
+                &c,
+                SourceId::BinanceVision,
+                &url,
+                "application/json",
+                None,
+                timeout,
+                MAX_UPSTREAM_JSON_BYTES,
+            )
+            .await
+        });
+    }
 
-    parse_binance_vision_json(&body, usdt_median_toman)
+    let mut all_assets = Vec::with_capacity(pairs.len());
+    let mut last_err: Option<SourceError> = None;
+    while let Some(joined) = set.join_next().await {
+        match joined {
+            Ok(Ok(HttpTextOutcome::Ok { body, .. })) => {
+                match parse_binance_vision_json_with_config(
+                    &body,
+                    usdt_median_toman,
+                    Some(now_unix),
+                    assets_cfg,
+                ) {
+                    Ok(mut chunk_assets) => all_assets.append(&mut chunk_assets),
+                    Err(err) => last_err = Some(err),
+                }
+            }
+            Ok(Err(err)) => last_err = Some(err),
+            _ => {}
+        }
+    }
+
+    if all_assets.is_empty() {
+        return Err(last_err.unwrap_or(SourceError::Empty {
+            source_id: SourceId::BinanceVision,
+        }));
+    }
+
+    // Preserve deterministic catalog order (BTC, ETH, BNB, SOL, ... then custom watchlist).
+    all_assets.sort_by_key(|a| {
+        CRYPTO_CATALOG
+            .iter()
+            .position(|c| c.symbol == a.symbol)
+            .unwrap_or(usize::MAX)
+    });
+
+    Ok(all_assets)
 }
 
 /// Pure deterministic parser for Binance Vision `/api/v3/ticker/24hr`.
@@ -285,18 +426,77 @@ pub fn parse_binance_vision_json(
     body: &str,
     usdt_median_toman: i64,
 ) -> Result<Vec<CryptoAsset>, SourceError> {
+    parse_binance_vision_json_with_config(
+        body,
+        usdt_median_toman,
+        None,
+        &AssetsRuntimeConfig::default(),
+    )
+}
+
+/// Pure deterministic parser rejecting `BREAK`/halted tickers (`closeTime` > 15m old or `quoteVolume <= 0`).
+pub fn parse_binance_vision_json_with_config(
+    body: &str,
+    usdt_median_toman: i64,
+    now_unix: Option<i64>,
+    assets_cfg: &AssetsRuntimeConfig,
+) -> Result<Vec<CryptoAsset>, SourceError> {
     let tickers: Vec<BinanceTicker> =
         serde_json::from_str(body).map_err(|e| SourceError::Parse {
             source_id: SourceId::BinanceVision,
             message: e.to_string(),
         })?;
 
-    let mut out = Vec::with_capacity(CRYPTO_DEFS.len());
+    let now_ms = now_unix.map(|s| s.saturating_mul(1_000));
+    let mut out = Vec::with_capacity(tickers.len());
+
     for t in tickers {
-        let Some((_, sym, name, name_fa)) = CRYPTO_DEFS.iter().find(|(k, ..)| *k == t.symbol)
-        else {
+        // Defensive `BREAK`/delisted ticker filter: reject frozen closeTime or zero 24h quoteVolume.
+        if let (Some(now_m), Some(close_m)) = (now_ms, t.close_time)
+            && close_m > 0
+            && now_m.saturating_sub(close_m) > BINANCE_MAX_STALE_MS
+        {
+            continue;
+        }
+        if let Some(ref qv) = t.quote_volume
+            && qv.parse::<f64>().is_ok_and(|v| v <= 0.0)
+        {
+            continue;
+        }
+
+        let meta = CRYPTO_CATALOG
+            .iter()
+            .find(|c| c.binance_pair == Some(t.symbol.as_str()))
+            .map(|c| {
+                (
+                    c.symbol.to_owned(),
+                    c.name_en.to_owned(),
+                    c.name_fa.to_owned(),
+                )
+            })
+            .or_else(|| {
+                let sym = t.symbol.strip_suffix("USDT")?;
+                assets_cfg
+                    .custom_crypto
+                    .iter()
+                    .find(|c| c.symbol.eq_ignore_ascii_case(sym))
+                    .map(|c| {
+                        (
+                            c.symbol.to_ascii_uppercase(),
+                            c.name_en.clone(),
+                            if c.name_fa.is_empty() {
+                                c.name_en.clone()
+                            } else {
+                                c.name_fa.clone()
+                            },
+                        )
+                    })
+            });
+
+        let Some((sym, name, name_fa)) = meta else {
             continue;
         };
+
         let Some(micro_usd) = parse_micro_usd(&t.last_price) else {
             continue;
         };
@@ -311,9 +511,9 @@ pub fn parse_binance_vision_json(
         };
 
         out.push(CryptoAsset {
-            symbol: (*sym).to_owned(),
-            name: (*name).to_owned(),
-            name_fa: (*name_fa).to_owned(),
+            symbol: sym,
+            name,
+            name_fa,
             price_micro_usd: micro_usd,
             price_usd,
             price_toman,
@@ -353,28 +553,97 @@ mod tests {
 
     #[test]
     fn parses_tgju_ajax_gold_and_fiat() {
-        let json = r#"{"current":{"geram18":{"p":"261,448,000","d":"1,200,000","dp":0.46,"dt":"high","t":"19:00"},"ons":{"p":"3,754.50","d":"12.0","dp":0.32,"dt":"low","t":"19:00"},"price_dollar_rl":{"p":"2,980,000","d":"10,000","dp":0.34,"dt":"high","t":"19:00"}}}"#;
+        let json = r#"{"current":{"geram18":{"p":"261,448,000","d":"1,200,000","dp":0.46,"dt":"high","t":"19:00"},"ons":{"p":"3,754.50","d":"12.0","dp":0.32,"dt":"low","t":"19:00"},"coin_blubber":{"p":"22,450,000","d":"0","dp":0,"dt":"","t":"19:00"},"price_dollar_rl":{"p":"2,980,000","d":"10,000","dp":0.34,"dt":"high","t":"19:00"}}}"#;
         let res = parse_tgju_ajax_json(json);
         assert!(res.is_ok());
         if let Ok((gold, fiat)) = res {
-            assert_eq!(gold.len(), 2);
+            assert_eq!(gold.len(), 3);
             assert_eq!(gold[0].price_toman, Some(26_144_800));
             assert_eq!(gold[1].price_usd, Some(3754.5));
+            assert_eq!(gold[2].symbol, "SEKEE_BUBBLE");
+            assert_eq!(gold[2].price_toman, Some(2_245_000));
             assert_eq!(fiat.len(), 1);
             assert_eq!(fiat[0].price_toman, Some(298_000));
         }
     }
 
     #[test]
-    fn parses_binance_vision_exact_micro_usd_to_toman() {
-        let json = r#"[{"symbol":"BTCUSDT","lastPrice":"47258.84000000","priceChangePercent":"-0.412","highPrice":"48168.00","lowPrice":"47000.00"}]"#;
-        let res = parse_binance_vision_json(json, 300_000);
+    fn tgju_fiat_unit_multipliers_jpy_iqd_amd_krw_exact() {
+        // Empirical live TGJU snapshot: ONLY price_jpy is per 100 units; IQD/AMD/KRW are per 1 unit!
+        let json = r#"{"current":{
+            "price_jpy":{"p":"1,825,090","d":"0","dp":0,"dt":"","t":"17 Azar"},
+            "price_iqd":{"p":"1,876","d":"0","dp":0,"dt":"","t":"17 Azar"},
+            "price_amd":{"p":"7,880","d":"0","dp":0,"dt":"","t":"17 Azar"},
+            "price_krw":{"p":"2,227","d":"0","dp":0,"dt":"","t":"17 Azar"}
+        }}"#;
+        let res = parse_tgju_ajax_json(json);
+        assert!(res.is_ok());
+        if let Ok((_gold, fiat)) = res {
+            let jpy = fiat.iter().find(|a| a.symbol == "JPY");
+            assert!(jpy.is_some());
+            if let Some(j) = jpy {
+                // 1,825,090 IRR / 100 JPY = 18,250.9 IRR = 1,825.09 Toman per 1 JPY
+                assert_eq!(j.unit_multiplier, 100);
+                assert_eq!(j.price_toman, Some(1_825));
+                assert_eq!(j.price_micro_toman, Some(1_825_090_000));
+            }
+            let iqd = fiat.iter().find(|a| a.symbol == "IQD");
+            assert!(iqd.is_some());
+            if let Some(i) = iqd {
+                // 1,876 IRR / 1 IQD = 187.6 Toman per 1 IQD (NOT divided by 100!)
+                assert_eq!(i.unit_multiplier, 1);
+                assert_eq!(i.price_toman, Some(188));
+                assert_eq!(i.price_micro_toman, Some(187_600_000));
+            }
+            let krw = fiat.iter().find(|a| a.symbol == "KRW");
+            assert!(krw.is_some());
+            if let Some(k) = krw {
+                assert_eq!(k.unit_multiplier, 1);
+                assert_eq!(k.price_micro_toman, Some(222_700_000));
+            }
+        }
+    }
+
+    #[test]
+    fn parses_binance_vision_exact_micro_usd_to_toman_and_drops_break_stale_tickers() {
+        let now_unix = 1_796_778_000i64;
+        let fresh_ms = (now_unix - 10) * 1_000;
+        let stale_ms = (now_unix - 86_400) * 1_000;
+        let json = format!(
+            r#"[
+                {{"symbol":"BTCUSDT","lastPrice":"47258.84000000","priceChangePercent":"-0.412","highPrice":"48168.00","lowPrice":"47000.00","quoteVolume":"1234567.0","closeTime":{fresh_ms}}},
+                {{"symbol":"SOLUSDT","lastPrice":"59.89","priceChangePercent":"0.0","highPrice":"60.0","lowPrice":"59.0","quoteVolume":"1000.0","closeTime":{stale_ms}}},
+                {{"symbol":"ETHUSDT","lastPrice":"1430.27","priceChangePercent":"0.0","highPrice":"1450.0","lowPrice":"1400.0","quoteVolume":"0.00000000","closeTime":{fresh_ms}}}
+            ]"#
+        );
+        let res = parse_binance_vision_json_with_config(
+            &json,
+            300_000,
+            Some(now_unix),
+            &AssetsRuntimeConfig::default(),
+        );
         assert!(res.is_ok());
         if let Ok(items) = res {
+            // Only BTCUSDT survives: SOLUSDT dropped for stale closeTime (>15m), ETHUSDT dropped for quoteVolume == 0!
             assert_eq!(items.len(), 1);
             assert_eq!(items[0].symbol, "BTC");
             assert_eq!(items[0].price_micro_usd, 47_258_840_000);
             assert_eq!(items[0].price_toman, 14_177_652_000);
+        }
+    }
+
+    #[test]
+    fn binance_chunk_urls_stay_at_or_below_20_symbols_for_weight_2() {
+        let pairs: Vec<String> = CRYPTO_CATALOG
+            .iter()
+            .filter_map(|c| c.binance_pair.map(ToOwned::to_owned))
+            .collect();
+        assert_eq!(pairs.len(), 40);
+        let urls = build_binance_chunk_urls(&pairs);
+        assert_eq!(urls.len(), 2);
+        for url in urls {
+            let commas = url.matches(',').count();
+            assert!(commas < BINANCE_CHUNK_SIZE);
         }
     }
 }

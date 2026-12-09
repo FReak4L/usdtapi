@@ -4,6 +4,7 @@
 
 pub mod alerts;
 pub mod api;
+pub mod catalog;
 pub mod config;
 pub mod convert;
 pub mod domain;

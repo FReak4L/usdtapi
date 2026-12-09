@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, broadcast, watch};
 use tracing::{debug, info, warn};
 
+use crate::config::AssetsRuntimeConfig;
 use crate::domain::{
     CircuitState, CryptoAsset, MarketSnapshot, RawExchangeQuote, SourceHealth, SourceId, TgjuAsset,
 };
@@ -64,6 +65,7 @@ pub struct PollerSettings {
     pub quality: QualityParams,
     pub sources: HashMap<SourceId, SourceSchedule>,
     pub manual_poll_cooldown_sec: u64,
+    pub assets: AssetsRuntimeConfig,
 }
 
 impl Default for PollerSettings {
@@ -76,6 +78,7 @@ impl Default for PollerSettings {
             quality: QualityParams::default(),
             sources,
             manual_poll_cooldown_sec: 10,
+            assets: AssetsRuntimeConfig::default(),
         }
     }
 }
@@ -290,6 +293,8 @@ struct PollerInner {
     last_good_gold: Arc<[TgjuAsset]>,
     last_good_fiat: Arc<[TgjuAsset]>,
     last_good_crypto: Arc<[CryptoAsset]>,
+    /// Live `TON/IRT` Toman price piggybacked from Wallex (`TONTMN`) / Exir (`ton-irt`).
+    last_ton_toman: Option<i64>,
 }
 
 impl PollerInner {
@@ -315,20 +320,56 @@ impl PollerInner {
         combined
     }
 
-    fn recompute_crypto_tomans(&mut self) {
-        if let Some(ref usdt) = self.last_good_usdt
-            && usdt.stats.median_toman > 0
-            && !self.last_good_crypto.is_empty()
-        {
-            let m = usdt.stats.median_toman;
-            let mut updated: Vec<CryptoAsset> = self.last_good_crypto.to_vec();
+    fn recompute_crypto_tomans(&mut self, assets_cfg: &AssetsRuntimeConfig) {
+        let usdt_median = self
+            .last_good_usdt
+            .as_ref()
+            .map(|u| u.stats.median_toman)
+            .filter(|&m| m > 0);
+        let mut updated: Vec<CryptoAsset> = self.last_good_crypto.to_vec();
+
+        if let Some(m) = usdt_median {
             for c in &mut updated {
+                if c.symbol == "TON" && self.last_ton_toman.is_some() {
+                    continue;
+                }
                 c.price_toman =
                     ((i128::from(c.price_micro_usd) * i128::from(m) + 500_000) / 1_000_000) as i64;
                 c.price_rial = c.price_toman.saturating_mul(10);
             }
-            self.last_good_crypto = Arc::from(updated);
         }
+
+        // Synthesize live TON from Wallex/Exir TON/IRT when Binance TONUSDT is BREAK/absent.
+        let ton_disabled = assets_cfg
+            .disabled
+            .iter()
+            .any(|s| s.eq_ignore_ascii_case("TON"));
+        if !ton_disabled && let Some(ton_toman) = self.last_ton_toman.filter(|&p| p > 0) {
+            let micro_usd = usdt_median.map_or(0, |m| {
+                ((i128::from(ton_toman) * 1_000_000 + i128::from(m) / 2) / i128::from(m)) as i64
+            });
+            let price_usd = (micro_usd as f64) / 1_000_000.0;
+            let ton_asset = CryptoAsset {
+                symbol: "TON".to_owned(),
+                name: "Toncoin".to_owned(),
+                name_fa: "تون‌کوین".to_owned(),
+                price_micro_usd: micro_usd,
+                price_usd,
+                price_toman: ton_toman,
+                price_rial: ton_toman.saturating_mul(10),
+                change_24h_pct: 0.0,
+                high_24h_usd: price_usd,
+                low_24h_usd: price_usd,
+            };
+            if let Some(slot) = updated.iter_mut().find(|c| c.symbol == "TON") {
+                *slot = ton_asset;
+            } else {
+                let pos = updated.len().min(2);
+                updated.insert(pos, ton_asset);
+            }
+        }
+
+        self.last_good_crypto = Arc::from(updated);
     }
 
     fn build_snapshot(
@@ -403,6 +444,7 @@ impl MarketPoller {
                 last_good_gold: Arc::from([]),
                 last_good_fiat: Arc::from([]),
                 last_good_crypto: Arc::from([]),
+                last_ton_toman: None,
             }),
             manual_in_flight: AtomicBool::new(false),
             last_manual_poll_unix: AtomicI64::new(0),
@@ -462,10 +504,19 @@ impl MarketPoller {
         let mut set = tokio::task::JoinSet::new();
         for (id, timeout, etag) in due_jobs {
             let client = self.client.clone();
+            let assets_cfg = settings.assets.clone();
             set.spawn(async move {
                 let started = Instant::now();
-                let res =
-                    fetch_source(&client, id, timeout, etag.as_deref(), now, usdt_median).await;
+                let res = fetch_source(
+                    &client,
+                    id,
+                    timeout,
+                    etag.as_deref(),
+                    now,
+                    usdt_median,
+                    &assets_cfg,
+                )
+                .await;
                 let latency_ms = started.elapsed().as_millis() as u64;
                 (id, latency_ms, res)
             });
@@ -500,14 +551,18 @@ impl MarketPoller {
                 st.last_latency_ms = Some(latency_ms);
 
                 match res {
-                    Ok(SourcePayload::UsdtQuotes(quotes)) => {
+                    Ok(SourcePayload::UsdtQuotes { quotes, ton_toman }) => {
                         st.breaker.record_success();
                         st.last_success_unix = Some(finish_now);
                         st.last_error = None;
                         st.last_quote_count = quotes.len();
                         st.cached_usdt_quotes = quotes;
+                        let quote_count = st.last_quote_count;
+                        debug!(source = %id, count = quote_count, latency_ms, "usdt source updated");
+                        if let Some(tp) = ton_toman.filter(|&p| p > 0) {
+                            inner.last_ton_toman = Some(tp);
+                        }
                         any_usdt_updated = true;
-                        debug!(source = %id, count = st.last_quote_count, latency_ms, "usdt source updated");
                     }
                     Ok(SourcePayload::TgjuMarkets(ConditionalFetch::NotModified)) => {
                         st.breaker.record_success();
@@ -592,7 +647,7 @@ impl MarketPoller {
 
             if any_usdt_updated || any_tgju_updated || any_crypto_updated {
                 if any_usdt_updated || any_crypto_updated {
-                    inner.recompute_crypto_tomans();
+                    inner.recompute_crypto_tomans(&settings.assets);
                 }
                 inner.version = inner.version.saturating_add(1);
                 Some(inner.build_snapshot(&settings, finish_now))
@@ -637,7 +692,7 @@ impl MarketPoller {
                     );
                 }
             }
-            inner.recompute_crypto_tomans();
+            inner.recompute_crypto_tomans(&settings.assets);
             inner.usdt_version = inner.usdt_version.saturating_add(1);
             inner.version = inner.version.saturating_add(1);
             inner.build_snapshot(&settings, now)

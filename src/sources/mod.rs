@@ -10,6 +10,7 @@ use std::time::Duration;
 use reqwest::{Client, Response};
 use thiserror::Error;
 
+use crate::config::AssetsRuntimeConfig;
 use crate::domain::{CryptoAsset, RawExchangeQuote, SourceId, TgjuAsset};
 
 /// Shared HTTP `User-Agent` identifying `usdtapi` politely to upstream providers.
@@ -59,7 +60,10 @@ pub enum ConditionalFetch<T> {
 /// Unified payload returned by any source fetch.
 #[derive(Debug, Clone)]
 pub enum SourcePayload {
-    UsdtQuotes(Vec<RawExchangeQuote>),
+    UsdtQuotes {
+        quotes: Vec<RawExchangeQuote>,
+        ton_toman: Option<i64>,
+    },
     TgjuMarkets(ConditionalFetch<(Vec<TgjuAsset>, Vec<TgjuAsset>)>),
     CryptoAssets(Vec<CryptoAsset>),
 }
@@ -226,21 +230,28 @@ pub async fn fetch_source(
     etag: Option<&str>,
     now_unix: i64,
     usdt_median_toman: i64,
+    assets_cfg: &AssetsRuntimeConfig,
 ) -> Result<SourcePayload, SourceError> {
     match source_id {
         SourceId::TgjuUsdt => tgju_html::fetch_tgju_usdt(client, timeout)
             .await
-            .map(SourcePayload::UsdtQuotes),
-        SourceId::TgjuMarket => markets::fetch_tgju_markets(client, timeout, etag)
+            .map(|quotes| SourcePayload::UsdtQuotes {
+                quotes,
+                ton_toman: None,
+            }),
+        SourceId::TgjuMarket => markets::fetch_tgju_markets(client, timeout, etag, assets_cfg)
             .await
             .map(SourcePayload::TgjuMarkets),
         SourceId::BinanceVision => {
-            markets::fetch_binance_vision(client, timeout, usdt_median_toman)
+            markets::fetch_binance_vision(client, timeout, usdt_median_toman, now_unix, assets_cfg)
                 .await
                 .map(SourcePayload::CryptoAssets)
         }
         tier1 => iran_direct::fetch_tier1(client, tier1, timeout, now_unix)
             .await
-            .map(SourcePayload::UsdtQuotes),
+            .map(|out| SourcePayload::UsdtQuotes {
+                quotes: out.quotes,
+                ton_toman: out.ton_toman,
+            }),
     }
 }
