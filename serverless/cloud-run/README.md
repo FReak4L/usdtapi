@@ -1,6 +1,6 @@
 # `usdtapi` on Google Cloud Run (0 LOC Adapter)
 
-Runs the unmodified `7.9 MiB` `usdtapi` binary natively on **Google Cloud Run** (`gen2`), keeping full background polling, `/api/v1/stream` SSE (up to `3600s` per connection), and `/tmp/usdtapi.db` SQLite WAL with **zero adapter code**.
+Runs the unmodified `8.0 MiB` `usdtapi` binary natively on **Google Cloud Run** (`gen2`), keeping full background polling, `/api/v1/stream` SSE (up to `3600s` per connection), and `/tmp/usdtapi.db` SQLite WAL with **zero adapter code**.
 
 ## Prerequisites
 
@@ -17,7 +17,7 @@ Run from the **repository root** (so the multi-stage Dockerfile can copy `Cargo.
 ```bash
 export PROJECT_ID="$(gcloud config get-value project)"
 export REGION="us-central1" # Free-tier eligible North America region (or europe-west1 for lower latency to Iran)
-export IMAGE="${REGION}-docker.pkg.dev/${PROJECT_ID}/usdtapi/usdtapi:0.3.0"
+export IMAGE="${REGION}-docker.pkg.dev/${PROJECT_ID}/usdtapi/usdtapi:0.3.1"
 
 # 1. Create an Artifact Registry repo (one-time)
 gcloud artifacts repositories create usdtapi \

@@ -1,14 +1,14 @@
-# Architecture & Design Decisions (`v0.3.0`)
+# Architecture & Design Decisions (`v0.3.1`)
 
 ## System Topology
 
 ```mermaid
 flowchart TB
-    subgraph Upstreams["14 Multi-Tier Live Upstreams (Declarative SOURCE_SPECS)"]
-        OB["6 Tier-1 Direct Orderbook Exchanges (Weight 100)<br/>Nobitex · Wallex · Bitpin L2 · OMPFinex L2 · Tabdeal · Exir"]
-        OTC["5 Tier-1 Direct OTC/Broker Exchanges (Weight 40)<br/>Bit24 Pro · TetherLand · AbanTether · OK-EX · Sarmayex"]
+    subgraph Upstreams["14 Multi-Tier Live Upstreams (Declarative SOURCE_SPECS in src/domain.rs)"]
+        OB["7 Tier-1 Direct Orderbook Exchanges (Weight 100)<br/>Nobitex · Wallex · Bitpin L2 · OMPFinex L2 · Tabdeal · Exir · Bit24 Pro"]
+        OTC["4 Tier-1 Direct OTC/Broker Exchanges (Weight 40)<br/>TetherLand · AbanTether · OK-EX · Sarmayex"]
         T2["Tier-2 Aggregator (Weight 25)<br/>TGJU USDT HTML (#assets1)"]
-        MK["Global & Domestic Markets (108+ Assets)<br/>Binance Vision (2x20 Gzip, 40+TON) · TGJU Ajax (ETag/304, 31 Gold + 36 Fiat)"]
+        MK["Global & Domestic Markets (109 Built-In Assets)<br/>Binance Vision (2x20 Gzip, 40+TON) · TGJU Ajax (ETag/304, 31 Gold/Coin + 36 Fiat)"]
     end
 
     subgraph Poller["Decoupled Background Poller (Tokio)"]
@@ -51,21 +51,21 @@ flowchart TB
 ## Architecture Decision Records (ADRs)
 
 ### ADR-001: 11 Tier-1 Direct Iranian Connectors + Declarative `SOURCE_SPECS` + Weight Hierarchy
-- **Context:** Single-source aggregators (`tgju.org`) suffer prolonged stalls where dozens of rows freeze simultaneously. Meanwhile, direct Iranian exchange APIs differ in liquidity depth: L2 orderbooks (`Nobitex`, `Wallex`, `Bitpin`, `OMPFinex`, `Tabdeal`, `Exir`) reflect live matched liquidity, whereas OTC/broker quotes (`Bit24 Pro`, `TetherLand`, `AbanTether`, `OK-EX`, `Sarmayex`) carry broker spreads and slower refresh rates.
-- **Decision:** Model all 14 sources declaratively in `SOURCE_SPECS` (`src/sources/mod.rs`) with `ExchangeKind` weights (`Orderbook = 100`, `OtcBroker = 40`, `Aggregator = 25`), per-source minimum poll floors (e.g., `Sarmayex min_poll_sec = 30`), and canonical slug deduplication preserving the fresher or higher-tier quote.
+- **Context:** Single-source aggregators (`tgju.org`) suffer prolonged stalls where dozens of rows freeze simultaneously. Meanwhile, direct Iranian exchange APIs differ in liquidity depth: L2 orderbooks (`Nobitex`, `Wallex`, `Bitpin`, `OMPFinex`, `Tabdeal`, `Exir`, `Bit24 Pro`) reflect live matched liquidity, whereas OTC/broker quotes (`TetherLand`, `AbanTether`, `OK-EX`, `Sarmayex`) carry broker spreads and slower refresh rates.
+- **Decision:** Model all 14 sources declaratively in `SOURCE_SPECS` (`src/domain.rs`) with `ExchangeKind` weights (`Orderbook = 100`, `OtcBroker = 40`, `Aggregator = 25`), per-source minimum poll floors (`15s` standard; `30s` for `sarmayex`, `tgju_usdt`, and `tgju_market`), and canonical slug deduplication preferring fresh Tier-1 direct quotes over Tier-2 scrapes.
 
-### ADR-002: Strict 12-Crate Minimal Budget (Zero OpenSSL, Zero CMake, Zero Macro Bloat)
-- **Context:** Target deployment includes constrained `4 GiB` Linux VPS hosts without `cmake`/`clang`, and every extra dependency widens supply-chain attack surface.
-- **Decision:** Hold the exact **12 direct crates** (`axum`, `tokio`, `reqwest(rustls)`, `serde(derive,rc)`, `serde_json`, `rusqlite(bundled)`, `tower-http`, `tracing`, `tracing-subscriber`, `thiserror`, `subtle`, `futures-core`) across the entire `v0.3.0` expansion. Pure-Rust audited std modules replace heavy crates:
+### ADR-002: Strict 12-Crate Minimal Budget & 4-Crate Core-Only Library Mode
+- **Context:** Target deployment includes constrained `4 GiB` Linux VPS hosts without `cmake`/`clang` as well as lightweight serverless/WASM consumers, and every extra dependency widens supply-chain attack surface.
+- **Decision:** Hold the exact **12 direct crates** (`axum`, `tokio`, `reqwest(rustls)`, `serde(derive,rc)`, `serde_json`, `rusqlite(bundled)`, `tower-http`, `tracing`, `tracing-subscriber`, `thiserror`, `subtle`, `futures-core`) in the full `server` build, and expose a **`--no-default-features` core-only mode** depending on just **4 pure-Rust crates** (`serde`, `serde_json`, `subtle`, `thiserror`) for embedding the domain models, V1–V10 quality engine, asset catalog, converter, and Jalali calendar in `wasm32` or lightweight workers. Isolated serverless adapters live in standalone packages under [`serverless/`](../serverless/README.md) (Google Cloud Run `0 LOC`, AWS Lambda `lambda_http`, Vercel Rust `vercel_runtime`) so zero serverless crates enter the root `Cargo.toml`/`Cargo.lock`. Pure-Rust audited std modules replace heavy crates:
   - HTML table scanner (`src/sources/tgju_html.rs`): single-pass zero-regex parser.
   - Calendar (`src/jalali.rs`): Hinnant Gregorian + Borkowski Jalali + RFC 3339 parser in $O(1)$ integer math.
   - Crypto signing (`src/alerts.rs`): FIPS 180-4 SHA-256 + RFC 2104 HMAC-SHA256 verified against RFC 4231 vectors.
   - Metrics (`src/api/metrics.rs`): lock-free atomic Prometheus `0.0.4` exposition with contiguous family output.
-  - OpenAPI (`openapi/openapi.json` + `tests/openapi_contract.rs`): design-first spec verified in CI for 1:1 route & schema parity.
+  - OpenAPI (`openapi/openapi.json` + `tests/openapi_contract.rs`): design-first spec verified in CI for 1:1 route, schema, and live response field parity.
 
 ### ADR-003: Per-Domain Immutable Snapshots, Lock-Free `watch` & Zero-Write Alert Watermarks
-- **Context:** Polling 14 sources across 108+ assets would cause unnecessary `ETag` invalidations and SQLite lock traffic if all domains shared a single version counter or evaluated alert SQL queries on every tick.
+- **Context:** Polling 14 sources across 109 built-in assets (plus custom watchlist) would cause unnecessary `ETag` invalidations and SQLite lock traffic if all domains shared a single version counter or evaluated alert SQL queries on every tick.
 - **Decision:** Store slices as `Arc<[T]>` with independent domain versions (`usdt_version`, `crypto_version`, `tgju_version`) so Binance ticks never invalidate `/api/v1/usdt` `304` caches. Maintain an in-memory `RwLock<Vec<AlertWatermark>>` cache synchronized by the SQLite writer thread so quiet ticks execute **zero** SQLite transactions.
 
 ### ADR-004: Fail-Closed Security, Pre-Auth Middleware & Connect-Time Anti-SSRF
-- **Decision:** Bind `127.0.0.1:8080` by default; fail-closed (`403`) on `/api/v1/admin/*` and `/api/v1/alerts*` unless `USDTAPI_ADMIN_API_KEY >= 32` bytes; verify Bearer tokens via `subtle::ConstantTimeEq` **before** JSON/Path/Query extractors run; throttle failed auth attempts per `IpAddr`; forbid runtime-supplied upstream URLs; validate webhook URLs via WHATWG URL parsing plus connect-time `SsrfSafeDnsResolver` on every delivery attempt.
+- **Decision:** Bind `127.0.0.1:8080` by default (with `0.0.0.0:$PORT` PaaS fallback only when `PORT` is explicitly set); fail-closed (`403`) on `/api/v1/admin/*` and `/api/v1/alerts*` unless `USDTAPI_ADMIN_API_KEY >= 32` bytes; verify Bearer tokens via `subtle::ConstantTimeEq` **before** JSON/Path/Query extractors run; throttle failed auth attempts per `IpAddr` (including `/metrics`) inside a bounded `10,000`-IP table; support exact IP and CIDR `USDTAPI_TRUSTED_PROXIES` with hardened multi-header `X-Forwarded-For` parsing; forbid runtime-supplied upstream URLs; validate webhook URLs via WHATWG URL parsing plus connect-time `SsrfSafeDnsResolver` on every delivery attempt.

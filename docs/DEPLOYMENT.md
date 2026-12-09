@@ -1,12 +1,12 @@
-# Production Deployment & SRE Operations Runbook (`v0.3.0`)
+# Production Deployment & SRE Operations Runbook (`v0.3.1`)
 
-This runbook provides production-ready, standards-compliant deployment templates and operational procedures for running **`usdtapi`** reliably across **Fly.io**, **Docker / Docker Compose**, **Linux `systemd`**, **Caddy / Nginx** TLS reverse proxies, and **GitHub Pages** static documentation portals.
+This runbook provides production-ready, standards-compliant deployment templates and operational procedures for running **`usdtapi`** reliably across **Fly.io**, **Docker / Docker Compose**, **Linux `systemd`**, **Google Cloud Run**, **AWS Lambda**, **Vercel Rust**, **Caddy / Nginx** TLS reverse proxies, and **GitHub Pages** static documentation portals.
 
 ---
 
 ## 1. Architecture & Runtime Footprint Constraints
 
-`usdtapi` is engineered as a **stateful single-binary service** (`7.9 MiB` stripped binary, `~14–15 MiB` live RSS across all 14 live feeds and 109 assets):
+`usdtapi` is engineered as a **stateful single-binary service** (`8.0 MiB` stripped binary, `14.2 – 14.3 MiB` live RSS across all 14 live feeds and 109 built-in assets):
 
 - **Always-on background pollers (`tokio::spawn`):** Polling runs continuously off the HTTP request path so public reads stay $O(1)$ lock-free via `tokio::sync::watch`.
 - **Embedded SQLite WAL (`rusqlite`):** Persists intraday samples, daily OHLC rollups, crossing alerts, and hot-reloadable `RuntimeConfig` audit trails through a single writer thread.
@@ -16,11 +16,16 @@ This runbook provides production-ready, standards-compliant deployment templates
 
 | Target | Suitability | Full Features (SSE, SQLite, Alerts, Admin) | Typical Cost |
 |---|---|---|---|
-| **Linux VPS (`systemd`)** | **Recommended** | Yes (100%) | Existing VPS (`>= 256 MB` RAM) |
-| **Docker / Docker Compose** | **Recommended** | Yes (100%) | Existing Docker host |
-| **Fly.io (Apps v2, 1 Machine + Volume)** | **Recommended** | Yes (100%) | `~$2.09/mo` (fits inside Fly's `$5/mo` Free Plan credit) |
-| **Pure Serverless (Lambda / Workers)** | Not natively supported | No — ephemeral disk & short timeouts break pollers, SQLite WAL & SSE | — |
+| **Linux VPS (`systemd`)** | **Recommended** | Yes (100%, persistent SQLite WAL + unlimited SSE) | Existing VPS (`>= 256 MiB` RAM) |
+| **Docker / Docker Compose** | **Recommended** | Yes (100%, persistent volume + unlimited SSE) | Existing Docker host |
+| **Fly.io (Apps v2, 1 Machine + Volume)** | **Recommended** | Yes (100%, persistent NVMe volume + unlimited SSE) | `~$2.09/mo` (fits inside Fly's `$5/mo` Free Plan credit) |
+| [**Google Cloud Run** (`serverless/cloud-run/`)](../serverless/cloud-run/README.md) | **Supported (0 LOC)** | Stock `8.0 MiB` binary, native SSE up to `3600s`, ephemeral `/tmp` SQLite WAL | Always-free tier (`2M` req, `1 GiB` NA egress/mo — pair with Cloudflare CDN) |
+| [**AWS Lambda (`arm64`)** (`serverless/aws-lambda/`)](../serverless/aws-lambda/README.md) | **Supported (Adapter)** | Isolated `lambda_http` adapter, lazy singleflight refresh, ephemeral `/tmp` SQLite; SSE billed & timeout-capped | Always-free tier (`1M` req + `400k` GB-s/mo) |
+| [**Vercel Rust (Fluid Compute)** (`serverless/vercel/`)](../serverless/vercel/README.md) | **Supported (Adapter)** | Isolated `vercel_runtime` adapter, lazy refresh, SSE up to `300s`, ephemeral `/tmp` SQLite | Hobby `$0` hard cap (non-commercial ToS); Pro for commercial |
+| **Monolithic Cloudflare Workers (`workers-rs`)** | Not natively supported | Ephemeral WASM runtime lacks `rusqlite`, `UPSTREAM_PROXY_URL`, and ArvanCloud-safe egress; **4-crate core library (`--no-default-features`) compiles cleanly for `wasm32`** for hybrid edge reads | — |
 | **GitHub Pages (`github.io`)** | Docs / OpenAPI UI only | Static Scalar `/docs` portal pointing at a live `usdtapi` backend | Free |
+
+> See [`serverless/README.md`](../serverless/README.md) for detailed trade-offs, deployment manifests, and isolated Cargo packages for Cloud Run, AWS Lambda, and Vercel Rust.
 
 ---
 
@@ -87,8 +92,8 @@ kill_signal = "SIGTERM"
 kill_timeout = "15s"
 ```
 
-> **Operational Note on Rate Limiting Behind Fly Proxy (`v0.3.0`):**
-> In `v0.3.0`, `USDTAPI_TRUSTED_PROXIES` matches exact TCP peer `IpAddr` entries before reading `X-Forwarded-For` and does not yet parse Fly's `Fly-Client-IP` header. Because Fly Proxy connects over internal dynamic proxy IPs, public traffic behind Fly Proxy may share the proxy's rate-limit bucket under high concurrency. Tune `http.rate_limit_rpm` and `http.rate_limit_burst` upward via `PATCH /api/v1/admin/config` for shared-edge deployments, or place a reverse proxy with a fixed IP in front of `usdtapi`.
+> **Operational Note on Rate Limiting Behind Fly Proxy (`v0.3.1`):**
+> `USDTAPI_TRUSTED_PROXIES` supports both exact IPs and **CIDR prefixes** (e.g., `10.0.0.0/8,169.254.0.0/16,127.0.0.1/32,::1/128`, including IPv4-mapped IPv6) before walking concatenated `X-Forwarded-For` headers, and does not yet parse Fly's `Fly-Client-IP` header directly. Configure your internal proxy CIDR in `USDTAPI_TRUSTED_PROXIES` (or tune `http.rate_limit_rpm` and `http.rate_limit_burst` via `PATCH /api/v1/admin/config`) so public clients behind Fly Proxy receive isolated per-IP rate-limit buckets.
 
 ### 2.3 Step-by-Step Fly.io Launch & Rollback
 
@@ -228,7 +233,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    image: usdtapi:0.3.0
+    image: usdtapi:0.3.1
     restart: unless-stopped
     read_only: true
     security_opt:
@@ -508,4 +513,4 @@ groups:
 1. **Zero-RPO Continuous Backups (Litestream):** Run [Litestream](https://litestream.io/) alongside `/data/usdtapi.db` to stream SQLite WAL frames continuously to S3 / Cloudflare R2 with sub-second RPO.
 2. **Global Read Scaling via Edge CDN:** Public `/api/v1/usdt`, `/api/v1/assets`, and `/api/v1/markets/*` already emit `Cache-Control: public, max-age=15, stale-while-revalidate=60` and domain-scoped Weak `ETags` — Cloudflare / Fastly absorbs tens of thousands of RPS in front of a single `256 MB` origin.
 3. **Multi-Region Read Replicas (LiteFS):** For sub-20ms global reads with local SQLite history queries, mount `/data` on Fly.io **LiteFS** (1 primary writer in `fra` + read replicas in edge regions).
-4. **Native Edge Proxy Header Support:** Future minor release (`v0.3.1+`) can add opt-in `Fly-Client-IP` / `CF-Connecting-IP` extraction gated strictly on private/ULA peer IPs.
+4. **Native Edge Proxy Header Support:** Future minor releases can add opt-in `Fly-Client-IP` / `CF-Connecting-IP` extraction gated strictly on trusted proxy CIDRs.
