@@ -423,6 +423,11 @@ pub enum QuoteFlag {
     Delayed,
     BadBidDropped,
     Allowlisted,
+    FrozenWarning,
+    ZeroSpread,
+    OutOf24hRange,
+    PhantomBidDropped,
+    OtcWeighted,
 }
 
 /// Machine-readable reason why an exchange quote was excluded from the trusted pool.
@@ -433,6 +438,42 @@ pub enum ExclusionReason {
     NoQuote,
     Stale,
     Outlier,
+    FrozenQuote,
+    VelocitySpike,
+}
+
+/// Per-validator execution telemetry emitted in [`UsdtSnapshot`] and `/metrics`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ValidatorStageStats {
+    pub id: String,
+    pub phase: String,
+    pub inspected: usize,
+    pub passed: usize,
+    pub flagged: usize,
+    pub rejected: usize,
+}
+
+/// Net-of-fee cross-exchange USDT/IRT arbitrage opportunity detected across trusted books.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ArbitrageOpportunity {
+    pub buy_slug: String,
+    pub buy_exchange: String,
+    pub buy_ask_toman: i64,
+    pub sell_slug: String,
+    pub sell_exchange: String,
+    pub sell_bid_toman: i64,
+    pub gross_spread_toman: i64,
+    pub gross_bps: f64,
+    pub net_bps: f64,
+    pub assumed_fee_bps: f64,
+}
+
+const fn default_exchange_kind() -> ExchangeKind {
+    ExchangeKind::Orderbook
+}
+
+const fn default_trust_score() -> f64 {
+    85.0
 }
 
 /// Validated, trusted exchange quote ready for public API responses.
@@ -442,6 +483,10 @@ pub struct TrustedExchange {
     pub name: String,
     pub source: SourceId,
     pub tier: SourceTier,
+    #[serde(default = "default_exchange_kind")]
+    pub exchange_kind: ExchangeKind,
+    #[serde(default = "default_trust_score")]
+    pub trust_score: f64,
     pub ask_toman: i64,
     pub ask_rial: i64,
     pub bid_toman: Option<i64>,
@@ -549,6 +594,9 @@ pub struct UsdtStats {
     pub band_pct: f64,
     /// Root-mean-square logarithmic price dispersion across trusted quotes in basis points.
     pub log_dispersion_bps: f64,
+    /// True when median jumped `> 100 bps` solely from exchange membership churn (surviving peers flat).
+    #[serde(default)]
+    pub quorum_drift: bool,
 }
 
 /// Complete filtered USDT market snapshot.
@@ -561,6 +609,10 @@ pub struct UsdtSnapshot {
     pub trusted: Vec<TrustedExchange>,
     pub excluded: Vec<ExcludedExchange>,
     pub bad_bids: Vec<BadBidExchange>,
+    #[serde(default)]
+    pub validators: Vec<ValidatorStageStats>,
+    #[serde(default)]
+    pub arbitrage: Vec<ArbitrageOpportunity>,
 }
 
 /// Single cryptocurrency market item (USD from Binance Vision + IRT via USDT median).

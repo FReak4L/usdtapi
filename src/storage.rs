@@ -919,6 +919,7 @@ mod tests {
             mad_pct: 0.1,
             band_pct: 2.5,
             log_dispersion_bps: 5.0,
+            quorum_drift: false,
         }
     }
 
