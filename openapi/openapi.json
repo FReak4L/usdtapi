@@ -255,10 +255,11 @@
       },
       "AlertRule": {
         "type": "object",
-        "required": ["id", "label", "metric", "direction", "target_toman", "one_shot", "cooldown_sec", "active"],
+        "required": ["id", "label", "asset", "metric", "direction", "target_toman", "one_shot", "cooldown_sec", "active"],
         "properties": {
           "id": { "type": "integer" },
           "label": { "type": "string" },
+          "asset": { "type": "string", "default": "USDT", "description": "Monitored asset symbol (USDT, BTC, GERAM18, USD, etc.)" },
           "metric": { "type": "string", "enum": ["median", "best_buy", "best_sell", "avg"] },
           "direction": { "type": "string", "enum": ["above", "below"] },
           "target_toman": { "type": "integer" },
@@ -266,6 +267,20 @@
           "cooldown_sec": { "type": "integer" },
           "webhook_url": { "type": ["string", "null"] },
           "active": { "type": "boolean" }
+        }
+      },
+      "AlertTestResponse": {
+        "type": "object",
+        "required": ["alert_id", "asset", "event", "has_webhook", "delivered", "signed", "observed_toman", "fired_at_unix"],
+        "properties": {
+          "alert_id": { "type": "integer" },
+          "asset": { "type": "string" },
+          "event": { "type": "string", "enum": ["usdtapi.alert.test"] },
+          "has_webhook": { "type": "boolean" },
+          "delivered": { "type": "boolean" },
+          "signed": { "type": "boolean" },
+          "observed_toman": { "type": "integer" },
+          "fired_at_unix": { "type": "integer" }
         }
       },
       "AlertsListResponse": {
@@ -309,6 +324,7 @@
         "required": ["direction", "target_toman"],
         "properties": {
           "label": { "type": "string", "maxLength": 64 },
+          "asset": { "type": "string", "default": "USDT", "description": "Built-in or custom asset symbol (default: USDT)" },
           "metric": { "type": "string", "enum": ["median", "best_buy", "best_sell", "avg"], "default": "median" },
           "direction": { "type": "string", "enum": ["above", "below"] },
           "target_toman": { "type": "integer", "minimum": 1 },
@@ -723,6 +739,28 @@
         ],
         "responses": {
           "204": { "description": "Alert deleted" },
+          "400": { "$ref": "#/components/responses/ProblemError" },
+          "401": { "$ref": "#/components/responses/ProblemError" },
+          "403": { "$ref": "#/components/responses/ProblemError" },
+          "404": { "$ref": "#/components/responses/ProblemError" },
+          "429": { "$ref": "#/components/responses/ProblemError" },
+          "500": { "$ref": "#/components/responses/ProblemError" }
+        }
+      }
+    },
+    "/api/v1/alerts/{id}/test": {
+      "post": {
+        "tags": ["Alerts"],
+        "security": [{ "AdminBearer": [] }],
+        "summary": "Trigger a non-mutating synthetic HMAC-SHA256 test webhook delivery for an alert",
+        "parameters": [
+          { "name": "id", "in": "path", "required": true, "schema": { "type": "integer" } }
+        ],
+        "responses": {
+          "200": {
+            "description": "Synthetic test delivery result",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AlertTestResponse" } } }
+          },
           "400": { "$ref": "#/components/responses/ProblemError" },
           "401": { "$ref": "#/components/responses/ProblemError" },
           "403": { "$ref": "#/components/responses/ProblemError" },

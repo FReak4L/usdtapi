@@ -202,6 +202,7 @@ fn build_test_app_full(
         db_path: ":memory:".to_owned(),
         admin_api_key: admin_key.map(ToOwned::to_owned),
         metrics_token: None,
+        webhook_secret: None,
         upstream_proxy_url: None,
         trusted_proxies: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
         log_format: "text".to_owned(),
