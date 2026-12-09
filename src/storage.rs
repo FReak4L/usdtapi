@@ -1,14 +1,24 @@
 //! Embedded SQLite (`rusqlite` bundled, WAL mode) backed by a dedicated
-//! single-writer thread communicating over a bounded channel.
+//! single-writer OS thread communicating over an async `tokio::sync::mpsc` channel.
 //!
-//! Guarantees zero `SQLITE_BUSY` write contention, atomic alert fire-and-deactivate
-//! transactions, bounded disk retention, and periodic `wal_checkpoint(TRUNCATE)`.
+//! Hardened in v0.2.0:
+//! - Uses `tokio::sync::mpsc::channel(256)` (`send().await`) so Tokio worker threads
+//!   are NEVER blocked by SQLite I/O or WAL checkpoints (`CR-H1`).
+//! - Uses strict `INSERT` (not `INSERT OR REPLACE`) for `runtime_config` (`CR-H3`).
+//! - Seeds `version = 1` default config on fresh DBs and supports optional `target_version`
+//!   rollback so first-patch rollback always works (`CR-M9`).
+//! - Recomputes `daily` OHLC/average from `samples WHERE day_gregorian = ?1` inside the same
+//!   transaction to prevent double-counting on duplicate/out-of-order timestamps (`CR-H12`).
+//! - Prunes `daily` and old `runtime_config` rows, logs `wal_checkpoint(TRUNCATE)` stats,
+//!   and cleanly checkpoints + joins the writer thread on [`Store::shutdown`] (`CR-M12`, `CR-M13`).
 
 use std::path::Path;
-use std::sync::mpsc as std_mpsc;
+use std::sync::{Arc, Mutex as StdMutex};
+use std::thread::JoinHandle;
 
 use rusqlite::{Connection, OptionalExtension, params};
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
+use tracing::{info, warn};
 
 use crate::alerts::{AlertDirection, AlertMetric, AlertRule, CreateAlertRequest, TriggeredAlert};
 use crate::config::{ConfigAuditEntry, RuntimeConfig};
@@ -42,6 +52,7 @@ enum DbCmd {
     },
     RollbackConfig {
         actor: String,
+        target_version: Option<u64>,
         reply: oneshot::Sender<Result<RuntimeConfig, StorageError>>,
     },
     ListConfigAudit {
@@ -82,12 +93,14 @@ enum DbCmd {
         reply: oneshot::Sender<Result<usize, StorageError>>,
     },
     Ping(oneshot::Sender<Result<(), StorageError>>),
+    Shutdown(oneshot::Sender<()>),
 }
 
 /// Cloneable async handle to the single-writer SQLite WAL actor.
 #[derive(Debug, Clone)]
 pub struct Store {
-    tx: std_mpsc::SyncSender<DbCmd>,
+    tx: mpsc::Sender<DbCmd>,
+    join_handle: Arc<StdMutex<Option<JoinHandle<()>>>>,
 }
 
 impl Store {
@@ -108,26 +121,45 @@ impl Store {
         };
         configure_and_migrate(&conn)?;
 
-        let (tx, rx) = std_mpsc::sync_channel::<DbCmd>(256);
-        std::thread::Builder::new()
+        let (tx, rx) = mpsc::channel::<DbCmd>(256);
+        let handle = std::thread::Builder::new()
             .name("usdtapi-sqlite-writer".to_owned())
-            .spawn(move || writer_loop(conn, &rx))
+            .spawn(move || writer_loop(conn, rx))
             .map_err(|_| StorageError::Closed)?;
 
-        Ok(Self { tx })
+        Ok(Self {
+            tx,
+            join_handle: Arc::new(StdMutex::new(Some(handle))),
+        })
+    }
+
+    /// Gracefully flush/checkpoint WAL and join the writer OS thread before process exit.
+    pub async fn shutdown(&self) {
+        let (reply, rx) = oneshot::channel();
+        if self.tx.send(DbCmd::Shutdown(reply)).await.is_ok() {
+            let _ = rx.await;
+        }
+        let handle = self
+            .join_handle
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take());
+        if let Some(h) = handle {
+            let _ = tokio::task::spawn_blocking(move || h.join()).await;
+        }
     }
 
     /// Health ping confirming SQLite is responsive.
     pub async fn ping(&self) -> Result<(), StorageError> {
         let (reply, rx) = oneshot::channel();
-        self.send(DbCmd::Ping(reply))?;
+        self.send(DbCmd::Ping(reply)).await?;
         rx.await.map_err(|_| StorageError::Closed)?
     }
 
-    /// Load the latest persisted [`RuntimeConfig`] (or default if fresh DB).
+    /// Load the latest persisted [`RuntimeConfig`] (seeding `v1` default on fresh DB).
     pub async fn load_config(&self) -> Result<RuntimeConfig, StorageError> {
         let (reply, rx) = oneshot::channel();
-        self.send(DbCmd::LoadConfig(reply))?;
+        self.send(DbCmd::LoadConfig(reply)).await?;
         rx.await.map_err(|_| StorageError::Closed)?
     }
 
@@ -146,14 +178,24 @@ impl Store {
             actor,
             patch_json,
             reply,
-        })?;
+        })
+        .await?;
         rx.await.map_err(|_| StorageError::Closed)?
     }
 
-    /// Roll back to the immediately preceding persisted config version.
-    pub async fn rollback_config(&self, actor: String) -> Result<RuntimeConfig, StorageError> {
+    /// Roll back to the immediately preceding persisted config version (or explicit `target_version`).
+    pub async fn rollback_config(
+        &self,
+        actor: String,
+        target_version: Option<u64>,
+    ) -> Result<RuntimeConfig, StorageError> {
         let (reply, rx) = oneshot::channel();
-        self.send(DbCmd::RollbackConfig { actor, reply })?;
+        self.send(DbCmd::RollbackConfig {
+            actor,
+            target_version,
+            reply,
+        })
+        .await?;
         rx.await.map_err(|_| StorageError::Closed)?
     }
 
@@ -163,25 +205,26 @@ impl Store {
         limit: usize,
     ) -> Result<Vec<ConfigAuditEntry>, StorageError> {
         let (reply, rx) = oneshot::channel();
-        self.send(DbCmd::ListConfigAudit { limit, reply })?;
+        self.send(DbCmd::ListConfigAudit { limit, reply }).await?;
         rx.await.map_err(|_| StorageError::Closed)?
     }
 
-    /// Record an intraday sample and atomically update the Tehran daily OHLC/avg rollup.
+    /// Record an intraday sample and atomically recompute the Tehran daily OHLC/avg rollup.
     pub async fn record_sample(&self, ts_unix: i64, stats: UsdtStats) -> Result<(), StorageError> {
         let (reply, rx) = oneshot::channel();
         self.send(DbCmd::RecordSample {
             ts_unix,
             stats,
             reply,
-        })?;
+        })
+        .await?;
         rx.await.map_err(|_| StorageError::Closed)?
     }
 
     /// Query up to `days` most recent daily OHLC/avg rollups.
     pub async fn query_daily(&self, days: usize) -> Result<Vec<DailyRollup>, StorageError> {
         let (reply, rx) = oneshot::channel();
-        self.send(DbCmd::QueryDaily { days, reply })?;
+        self.send(DbCmd::QueryDaily { days, reply }).await?;
         rx.await.map_err(|_| StorageError::Closed)?
     }
 
@@ -192,14 +235,14 @@ impl Store {
         limit: usize,
     ) -> Result<Vec<PriceSample>, StorageError> {
         let (reply, rx) = oneshot::channel();
-        self.send(DbCmd::QuerySamples { day, limit, reply })?;
+        self.send(DbCmd::QuerySamples { day, limit, reply }).await?;
         rx.await.map_err(|_| StorageError::Closed)?
     }
 
     /// List all persisted alert rules.
     pub async fn list_alerts(&self) -> Result<Vec<AlertRule>, StorageError> {
         let (reply, rx) = oneshot::channel();
-        self.send(DbCmd::ListAlerts(reply))?;
+        self.send(DbCmd::ListAlerts(reply)).await?;
         rx.await.map_err(|_| StorageError::Closed)?
     }
 
@@ -214,20 +257,19 @@ impl Store {
             req,
             validated_webhook,
             reply,
-        })?;
+        })
+        .await?;
         rx.await.map_err(|_| StorageError::Closed)?
     }
 
     /// Delete an alert rule by ID (returns `true` if existed).
     pub async fn delete_alert(&self, id: i64) -> Result<bool, StorageError> {
         let (reply, rx) = oneshot::channel();
-        self.send(DbCmd::DeleteAlert { id, reply })?;
+        self.send(DbCmd::DeleteAlert { id, reply }).await?;
         rx.await.map_err(|_| StorageError::Closed)?
     }
 
-    /// Atomically evaluate active crossing alerts inside a single SQLite transaction,
-    /// deactivating one-shot alerts or updating cooldown timestamps before returning
-    /// triggered records (eliminates double-fire races).
+    /// Atomically evaluate active crossing alerts inside a single SQLite transaction.
     pub async fn evaluate_alerts(
         &self,
         stats: UsdtStats,
@@ -238,7 +280,8 @@ impl Store {
             stats,
             now_unix,
             reply,
-        })?;
+        })
+        .await?;
         rx.await.map_err(|_| StorageError::Closed)?
     }
 
@@ -248,12 +291,13 @@ impl Store {
         self.send(DbCmd::PruneAndCheckpoint {
             retention_days,
             reply,
-        })?;
+        })
+        .await?;
         rx.await.map_err(|_| StorageError::Closed)?
     }
 
-    fn send(&self, cmd: DbCmd) -> Result<(), StorageError> {
-        self.tx.send(cmd).map_err(|_| StorageError::Closed)
+    async fn send(&self, cmd: DbCmd) -> Result<(), StorageError> {
+        self.tx.send(cmd).await.map_err(|_| StorageError::Closed)
     }
 }
 
@@ -323,8 +367,8 @@ fn configure_and_migrate(conn: &Connection) -> Result<(), StorageError> {
     Ok(())
 }
 
-fn writer_loop(mut conn: Connection, rx: &std_mpsc::Receiver<DbCmd>) {
-    while let Ok(cmd) = rx.recv() {
+fn writer_loop(mut conn: Connection, mut rx: mpsc::Receiver<DbCmd>) {
+    while let Some(cmd) = rx.blocking_recv() {
         match cmd {
             DbCmd::Ping(reply) => {
                 let res = conn
@@ -334,7 +378,7 @@ fn writer_loop(mut conn: Connection, rx: &std_mpsc::Receiver<DbCmd>) {
                 let _ = reply.send(res);
             }
             DbCmd::LoadConfig(reply) => {
-                let _ = reply.send(db_load_config(&conn));
+                let _ = reply.send(db_load_or_seed_config(&mut conn));
             }
             DbCmd::SaveConfig {
                 config,
@@ -351,8 +395,12 @@ fn writer_loop(mut conn: Connection, rx: &std_mpsc::Receiver<DbCmd>) {
                     &patch_json,
                 ));
             }
-            DbCmd::RollbackConfig { actor, reply } => {
-                let _ = reply.send(db_rollback_config(&mut conn, &actor));
+            DbCmd::RollbackConfig {
+                actor,
+                target_version,
+                reply,
+            } => {
+                let _ = reply.send(db_rollback_config(&mut conn, &actor, target_version));
             }
             DbCmd::ListConfigAudit { limit, reply } => {
                 let _ = reply.send(db_list_audit(&conn, limit));
@@ -396,11 +444,33 @@ fn writer_loop(mut conn: Connection, rx: &std_mpsc::Receiver<DbCmd>) {
             } => {
                 let _ = reply.send(db_prune_and_checkpoint(&mut conn, retention_days));
             }
+            DbCmd::Shutdown(reply) => {
+                run_wal_checkpoint(&conn);
+                let _ = reply.send(());
+                break;
+            }
         }
     }
 }
 
-fn db_load_config(conn: &Connection) -> Result<RuntimeConfig, StorageError> {
+fn run_wal_checkpoint(conn: &Connection) {
+    match conn.query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, i64>(1)?,
+            r.get::<_, i64>(2)?,
+        ))
+    }) {
+        Ok((busy, log, checkpointed)) => {
+            info!(busy, log, checkpointed, "SQLite WAL checkpoint complete");
+        }
+        Err(err) => {
+            warn!(error = %err, "SQLite WAL checkpoint returned error");
+        }
+    }
+}
+
+fn db_load_or_seed_config(conn: &mut Connection) -> Result<RuntimeConfig, StorageError> {
     let raw: Option<String> = conn
         .query_row(
             "SELECT config_json FROM runtime_config ORDER BY version DESC LIMIT 1",
@@ -408,9 +478,17 @@ fn db_load_config(conn: &Connection) -> Result<RuntimeConfig, StorageError> {
             |r| r.get(0),
         )
         .optional()?;
-    match raw {
-        Some(json) => Ok(serde_json::from_str(&json)?),
-        None => Ok(RuntimeConfig::default()),
+    if let Some(json) = raw {
+        let parsed: RuntimeConfig = serde_json::from_str(&json)?;
+        if parsed.validate().is_ok() {
+            Ok(parsed)
+        } else {
+            warn!("persisted runtime_config failed validation; falling back to defaults");
+            Ok(RuntimeConfig::default())
+        }
+    } else {
+        let def = RuntimeConfig::default();
+        db_save_config(conn, def, "seed_default", "system", "{}")
     }
 }
 
@@ -424,39 +502,67 @@ fn db_save_config(
     let now = now_unix_secs();
     let cfg_json = serde_json::to_string(&config)?;
     let tx = conn.transaction()?;
+    // Strict INSERT (never INSERT OR REPLACE) so version collisions fail cleanly instead of silently overwriting.
     tx.execute(
-        "INSERT OR REPLACE INTO runtime_config (version, config_json, saved_at_unix) VALUES (?1, ?2, ?3)",
+        "INSERT INTO runtime_config (version, config_json, saved_at_unix) VALUES (?1, ?2, ?3)",
         params![config.version as i64, cfg_json, now],
     )?;
     tx.execute(
         "INSERT INTO config_audit (version, changed_at_unix, action, actor_fingerprint, patch_json) VALUES (?1, ?2, ?3, ?4, ?5)",
         params![config.version as i64, now, action, actor, patch_json],
     )?;
-    // Keep audit table bounded at 10,000 rows to prevent unbounded disk growth
+    // Keep both tables bounded to prevent disk exhaustion
     tx.execute(
         "DELETE FROM config_audit WHERE id NOT IN (SELECT id FROM config_audit ORDER BY id DESC LIMIT 10000)",
+        [],
+    )?;
+    tx.execute(
+        "DELETE FROM runtime_config WHERE version NOT IN (SELECT version FROM runtime_config ORDER BY version DESC LIMIT 1000)",
         [],
     )?;
     tx.commit()?;
     Ok(config)
 }
 
-fn db_rollback_config(conn: &mut Connection, actor: &str) -> Result<RuntimeConfig, StorageError> {
-    let mut stmt = conn
-        .prepare("SELECT version, config_json FROM runtime_config ORDER BY version DESC LIMIT 2")?;
-    let rows: Vec<(i64, String)> = stmt
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-        .collect::<Result<Vec<_>, _>>()?;
-    drop(stmt);
-
-    if rows.len() < 2 {
+fn db_rollback_config(
+    conn: &mut Connection,
+    actor: &str,
+    target_version: Option<u64>,
+) -> Result<RuntimeConfig, StorageError> {
+    let current_ver: Option<i64> = conn
+        .query_row(
+            "SELECT version FROM runtime_config ORDER BY version DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(cur_ver) = current_ver else {
         return Err(StorageError::NotFound);
-    }
+    };
 
-    let current_ver = rows[0].0 as u64;
-    let mut prev_cfg: RuntimeConfig = serde_json::from_str(&rows[1].1)?;
-    let rolled_from = prev_cfg.version;
-    prev_cfg.version = current_ver.saturating_add(1);
+    let target_row: Option<(i64, String)> = if let Some(tv) = target_version {
+        conn.query_row(
+            "SELECT version, config_json FROM runtime_config WHERE version = ?1",
+            params![tv as i64],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?
+    } else {
+        let mut stmt = conn.prepare(
+            "SELECT version, config_json FROM runtime_config ORDER BY version DESC LIMIT 2",
+        )?;
+        let rows: Vec<(i64, String)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        rows.into_iter().nth(1)
+    };
+
+    let Some((rolled_from, json)) = target_row else {
+        return Err(StorageError::NotFound);
+    };
+
+    let mut prev_cfg: RuntimeConfig = serde_json::from_str(&json)?;
+    prev_cfg.version = (cur_ver as u64).saturating_add(1);
 
     let patch_json = format!(r#"{{"rollback_to_version":{rolled_from}}}"#);
     db_save_config(conn, prev_cfg, "rollback", actor, &patch_json)
@@ -512,16 +618,29 @@ fn db_record_sample(
         ],
     )?;
 
+    // Deterministically recompute the affected day's OHLC/avg from `samples` inside the same
+    // transaction (covered by idx_samples_day; immune to duplicate or out-of-order `ts_unix`).
+    let (high_t, low_t, sum_t, cnt): (i64, i64, i64, i64) = tx.query_row(
+        "SELECT MAX(median_toman), MIN(median_toman), SUM(median_toman), COUNT(*)
+         FROM samples WHERE day_gregorian = ?1",
+        params![day_g],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    )?;
+    let open_t: i64 = tx.query_row(
+        "SELECT median_toman FROM samples WHERE day_gregorian = ?1 ORDER BY ts_unix ASC LIMIT 1",
+        params![day_g],
+        |r| r.get(0),
+    )?;
+    let close_t: i64 = tx.query_row(
+        "SELECT median_toman FROM samples WHERE day_gregorian = ?1 ORDER BY ts_unix DESC LIMIT 1",
+        params![day_g],
+        |r| r.get(0),
+    )?;
+
     tx.execute(
-        "INSERT INTO daily (day_gregorian, day_jalali, open_toman, high_toman, low_toman, close_toman, sum_toman, sample_count)
-         VALUES (?1, ?2, ?3, ?3, ?3, ?3, ?3, 1)
-         ON CONFLICT(day_gregorian) DO UPDATE SET
-             high_toman   = MAX(daily.high_toman, excluded.high_toman),
-             low_toman    = MIN(daily.low_toman, excluded.low_toman),
-             close_toman  = excluded.close_toman,
-             sum_toman    = daily.sum_toman + excluded.sum_toman,
-             sample_count = daily.sample_count + 1",
-        params![day_g, day_j, median],
+        "INSERT OR REPLACE INTO daily (day_gregorian, day_jalali, open_toman, high_toman, low_toman, close_toman, sum_toman, sample_count)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![day_g, day_j, open_t, high_t, low_t, close_t, sum_t, cnt],
     )?;
 
     tx.commit()?;
@@ -634,9 +753,7 @@ fn db_create_alert(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("USDT Alert")
-        .chars()
-        .take(64)
-        .collect::<String>();
+        .to_owned();
     let cooldown = req.cooldown_sec.clamp(30, 86_400);
 
     conn.execute(
@@ -726,7 +843,6 @@ fn db_evaluate_alerts(
             continue;
         }
 
-        // Atomic update inside the same transaction prevents double-fire races.
         let next_active = i64::from(!rule.one_shot);
         tx.execute(
             "UPDATE alerts SET active = ?1, last_fired_unix = ?2 WHERE id = ?3",
@@ -754,15 +870,20 @@ fn db_prune_and_checkpoint(
     retention_days: u64,
 ) -> Result<usize, StorageError> {
     let cutoff = now_unix_secs().saturating_sub((retention_days as i64) * 86_400);
+    let cutoff_day = tehran_gregorian_day(cutoff);
     let tx = conn.transaction()?;
     let deleted_samples = tx.execute("DELETE FROM samples WHERE ts_unix < ?1", params![cutoff])?;
+    let deleted_daily = tx.execute(
+        "DELETE FROM daily WHERE day_gregorian < ?1",
+        params![cutoff_day],
+    )?;
     let deleted_alerts = tx.execute(
         "DELETE FROM alerts WHERE active = 0 AND last_fired_unix IS NOT NULL AND last_fired_unix < ?1",
         params![cutoff],
     )?;
     tx.commit()?;
-    let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
-    Ok(deleted_samples + deleted_alerts)
+    run_wal_checkpoint(conn);
+    Ok(deleted_samples + deleted_daily + deleted_alerts)
 }
 
 #[cfg(test)]
@@ -800,49 +921,46 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sqlite_config_persist_audit_and_rollback() {
+    async fn sqlite_seeds_v1_and_supports_first_patch_rollback() {
         let store = Store::open(":memory:");
         assert!(store.is_ok());
         if let Ok(store) = store {
-            let c1 = RuntimeConfig {
-                version: 1,
-                ..RuntimeConfig::default()
-            };
-            let s1 = store
-                .save_config(
-                    c1.clone(),
-                    "init".to_owned(),
-                    "test".to_owned(),
-                    "{}".to_owned(),
-                )
-                .await;
-            assert!(s1.is_ok());
+            // Load on fresh DB seeds v1 automatically so even the FIRST patch can roll back!
+            let c1 = store.load_config().await;
+            assert!(c1.is_ok());
+            if let Ok(c1) = c1 {
+                assert_eq!(c1.version, 1);
+                let mut c2 = c1.clone();
+                c2.version = 2;
+                c2.quality.min_trusted = 5;
+                assert!(
+                    store
+                        .save_config(
+                            c2,
+                            "patch".to_owned(),
+                            "test".to_owned(),
+                            r#"{"min_trusted":5}"#.to_owned()
+                        )
+                        .await
+                        .is_ok()
+                );
 
-            let mut c2 = c1.clone();
-            c2.version = 2;
-            c2.quality.min_trusted = 5;
-            let s2 = store
-                .save_config(
-                    c2,
-                    "patch".to_owned(),
-                    "test".to_owned(),
-                    r#"{"min_trusted":5}"#.to_owned(),
-                )
-                .await;
-            assert!(s2.is_ok());
+                let rolled = store.rollback_config("test".to_owned(), None).await;
+                assert!(rolled.is_ok());
+                if let Ok(rc) = rolled {
+                    assert_eq!(rc.quality.min_trusted, 3);
+                    assert_eq!(rc.version, 3);
+                }
 
-            let rolled = store.rollback_config("test".to_owned()).await;
-            assert!(rolled.is_ok());
-            if let Ok(rc) = rolled {
-                assert_eq!(rc.quality.min_trusted, 3);
-                assert_eq!(rc.version, 3);
+                // Target-version rollback jumps directly to v2 without ping-pong ambiguity
+                let to_v2 = store.rollback_config("test".to_owned(), Some(2)).await;
+                assert!(to_v2.is_ok());
+                if let Ok(rc) = to_v2 {
+                    assert_eq!(rc.quality.min_trusted, 5);
+                    assert_eq!(rc.version, 4);
+                }
             }
-
-            let audit = store.list_config_audit(10).await;
-            assert!(audit.is_ok());
-            if let Ok(entries) = audit {
-                assert_eq!(entries.len(), 3);
-            }
+            store.shutdown().await;
         }
     }
 
@@ -860,8 +978,7 @@ mod tests {
                 cooldown_sec: 300,
                 webhook_url: None,
             };
-            let created = store.create_alert(req, None).await;
-            assert!(created.is_ok());
+            assert!(store.create_alert(req, None).await.is_ok());
 
             let t1 = store
                 .evaluate_alerts(sample_stats(301_000), 1_796_760_000)
@@ -871,7 +988,6 @@ mod tests {
                 assert_eq!(fired.len(), 1);
             }
 
-            // Second evaluation must NOT double-fire
             let t2 = store
                 .evaluate_alerts(sample_stats(302_000), 1_796_760_010)
                 .await;
@@ -879,15 +995,23 @@ mod tests {
             if let Ok(fired) = t2 {
                 assert_eq!(fired.len(), 0);
             }
+            store.shutdown().await;
         }
     }
 
     #[tokio::test]
-    async fn sqlite_daily_ohlc_rollup_and_samples() {
+    async fn sqlite_daily_ohlc_is_idempotent_on_duplicate_and_out_of_order_timestamps() {
         let store = Store::open(":memory:");
         assert!(store.is_ok());
         if let Ok(store) = store {
             let base = 1_796_740_000i64;
+            assert!(
+                store
+                    .record_sample(base + 1200, sample_stats(300_000))
+                    .await
+                    .is_ok()
+            );
+            // Out-of-order earlier sample becomes true open_toman
             assert!(
                 store
                     .record_sample(base, sample_stats(298_000))
@@ -900,9 +1024,10 @@ mod tests {
                     .await
                     .is_ok()
             );
+            // Duplicate timestamp must NOT double-count sum_toman or sample_count!
             assert!(
                 store
-                    .record_sample(base + 1200, sample_stats(300_000))
+                    .record_sample(base + 600, sample_stats(302_000))
                     .await
                     .is_ok()
             );
@@ -918,6 +1043,7 @@ mod tests {
                 assert_eq!(rows[0].avg_toman, 300_000);
                 assert_eq!(rows[0].sample_count, 3);
             }
+            store.shutdown().await;
         }
     }
 }

@@ -2,34 +2,64 @@
 //! with compile-time hard `min..=max` security bounds.
 
 use std::collections::BTreeMap;
-use std::net::SocketAddr;
+use std::fmt;
+use std::net::{IpAddr, SocketAddr};
 
 use serde::{Deserialize, Serialize};
 
 use crate::domain::SourceId;
+use crate::jalali::normalize_exchange_slug;
 use crate::poller::{PollerSettings, SourceSchedule};
 use crate::quality::QualityParams;
 
-/// Minimum required length (in bytes) for `USDTAPI_ADMIN_API_KEY` before admin routes activate.
+/// Minimum required length (in bytes) for `USDTAPI_ADMIN_API_KEY` and `USDTAPI_METRICS_TOKEN`.
 pub const MIN_ADMIN_KEY_LEN: usize = 32;
 
 /// Static process-level configuration read exclusively from environment variables at startup.
 ///
 /// Security-sensitive transport settings (`bind_addr`, `admin_api_key`, `upstream_proxy_url`)
-/// are intentionally immutable at runtime.
-#[derive(Debug, Clone)]
+/// are intentionally immutable at runtime and redacted in [`fmt::Debug`].
+#[derive(Clone)]
 pub struct EnvConfig {
     pub bind_addr: SocketAddr,
     pub db_path: String,
     pub admin_api_key: Option<String>,
     pub metrics_token: Option<String>,
     pub upstream_proxy_url: Option<String>,
+    pub trusted_proxies: Vec<IpAddr>,
     pub log_format: String,
     pub cors_origins: String,
 }
 
+impl fmt::Debug for EnvConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EnvConfig")
+            .field("bind_addr", &self.bind_addr)
+            .field("db_path", &self.db_path)
+            .field(
+                "admin_api_key",
+                &self.admin_api_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "metrics_token",
+                &self.metrics_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "upstream_proxy_url",
+                &self.upstream_proxy_url.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("trusted_proxies", &self.trusted_proxies)
+            .field("log_format", &self.log_format)
+            .field("cors_origins", &self.cors_origins)
+            .finish()
+    }
+}
+
 impl EnvConfig {
     /// Load startup configuration from process environment variables with fail-closed defaults.
+    ///
+    /// Fails fast if `USDTAPI_ADMIN_API_KEY` or `USDTAPI_METRICS_TOKEN` is set non-empty
+    /// but shorter than 32 bytes.
     pub fn from_env() -> Result<Self, String> {
         let bind_raw =
             std::env::var("USDTAPI_BIND_ADDR").unwrap_or_else(|_| "127.0.0.1:8080".to_owned());
@@ -40,20 +70,58 @@ impl EnvConfig {
         let db_path =
             std::env::var("USDTAPI_DB_PATH").unwrap_or_else(|_| "./data/usdtapi.db".to_owned());
 
-        let admin_api_key = std::env::var("USDTAPI_ADMIN_API_KEY")
-            .ok()
-            .map(|s| s.trim().to_owned())
-            .filter(|s| s.len() >= MIN_ADMIN_KEY_LEN);
+        let admin_api_key = match std::env::var("USDTAPI_ADMIN_API_KEY") {
+            Ok(raw) => {
+                let s = raw.trim().to_owned();
+                if s.is_empty() {
+                    None
+                } else if s.len() < MIN_ADMIN_KEY_LEN {
+                    return Err(format!(
+                        "USDTAPI_ADMIN_API_KEY must be at least {MIN_ADMIN_KEY_LEN} bytes (got {})",
+                        s.len()
+                    ));
+                } else {
+                    Some(s)
+                }
+            }
+            Err(_) => None,
+        };
 
-        let metrics_token = std::env::var("USDTAPI_METRICS_TOKEN")
-            .ok()
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty());
+        let metrics_token = match std::env::var("USDTAPI_METRICS_TOKEN") {
+            Ok(raw) => {
+                let s = raw.trim().to_owned();
+                if s.is_empty() {
+                    None
+                } else if s.len() < MIN_ADMIN_KEY_LEN {
+                    return Err(format!(
+                        "USDTAPI_METRICS_TOKEN must be at least {MIN_ADMIN_KEY_LEN} bytes (got {})",
+                        s.len()
+                    ));
+                } else {
+                    Some(s)
+                }
+            }
+            Err(_) => None,
+        };
 
         let upstream_proxy_url = std::env::var("UPSTREAM_PROXY_URL")
             .ok()
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty());
+
+        let trusted_proxies = match std::env::var("USDTAPI_TRUSTED_PROXIES") {
+            Ok(raw) => {
+                let mut out = Vec::new();
+                for part in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    let ip: IpAddr = part.parse().map_err(|e| {
+                        format!("invalid IP in USDTAPI_TRUSTED_PROXIES '{part}': {e}")
+                    })?;
+                    out.push(ip);
+                }
+                out
+            }
+            Err(_) => Vec::new(),
+        };
 
         let log_format = std::env::var("USDTAPI_LOG_FORMAT").unwrap_or_else(|_| "text".to_owned());
         let cors_origins = std::env::var("USDTAPI_CORS_ORIGINS").unwrap_or_else(|_| "*".to_owned());
@@ -64,6 +132,7 @@ impl EnvConfig {
             admin_api_key,
             metrics_token,
             upstream_proxy_url,
+            trusted_proxies,
             log_format,
             cors_origins,
         })
@@ -588,10 +657,14 @@ fn validate_list(errs: &mut Vec<ValidationViolation>, field: &str, list: &[Strin
             reason: "cannot exceed 200 entries".to_owned(),
         });
     }
-    if list.iter().any(|s| s.trim().is_empty() || s.len() > 64) {
+    if list
+        .iter()
+        .any(|s| s.trim().is_empty() || s.len() > 64 || normalize_exchange_slug(s).is_empty())
+    {
         errs.push(ValidationViolation {
             field: field.to_owned(),
-            reason: "each entry must be 1..=64 bytes".to_owned(),
+            reason: "each entry must be 1..=64 bytes and contain a valid exchange identifier"
+                .to_owned(),
         });
     }
 }

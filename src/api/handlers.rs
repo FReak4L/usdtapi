@@ -695,16 +695,22 @@ pub async fn get_stream(
         quorum_ok: snap.usdt.as_ref().is_some_and(|u| u.stats.quorum_ok),
     });
 
-    let sse = subscribe_sse(&state.event_tx, state.metrics.clone(), max_clients, initial)
-        .ok_or_else(|| {
-            ApiError::new(
-                ErrorCode::SseLimitReached,
-                format!("Active SSE subscriber limit ({max_clients}) reached."),
-                "/api/v1/stream",
-                trace_id,
-            )
-            .with_retry_after(10)
-        })?;
+    let sse = subscribe_sse(
+        &state.event_tx,
+        state.shutdown_rx.clone(),
+        state.metrics.clone(),
+        max_clients,
+        initial,
+    )
+    .ok_or_else(|| {
+        ApiError::new(
+            ErrorCode::SseLimitReached,
+            format!("Active SSE subscriber limit ({max_clients}) reached."),
+            "/api/v1/stream",
+            trace_id,
+        )
+        .with_retry_after(10)
+    })?;
 
     Ok(sse.into_response())
 }
@@ -868,6 +874,8 @@ pub async fn admin_patch_config(
         &trace_id,
     )?;
 
+    // Serialize all config mutations across read -> validate -> SQLite -> publish (`CR-H3`).
+    let _write_guard = state.config_write_lock.lock().await;
     let current = state.config.read().await.clone();
     let candidate = current.apply_patch(&patch).map_err(|violations| {
         ApiError::new(
@@ -919,6 +927,7 @@ pub async fn admin_reset_config(
         &trace_id,
     )?;
 
+    let _write_guard = state.config_write_lock.lock().await;
     let cur_ver = state.config.read().await.version;
     let fresh = RuntimeConfig {
         version: cur_ver.saturating_add(1),
@@ -947,10 +956,16 @@ pub async fn admin_reset_config(
     Ok(Json(saved).into_response())
 }
 
-/// `POST /api/v1/admin/config/rollback`
+#[derive(Debug, Deserialize)]
+pub struct RollbackQuery {
+    pub version: Option<u64>,
+}
+
+/// `POST /api/v1/admin/config/rollback` (supports optional `?version=<N>`)
 pub async fn admin_rollback_config(
     State(state): State<AppState>,
     req_headers: HeaderMap,
+    Query(query): Query<RollbackQuery>,
 ) -> Result<Response, ApiError> {
     let trace_id = request_trace_id(&req_headers);
     let actor = require_admin_bearer(
@@ -960,23 +975,28 @@ pub async fn admin_rollback_config(
         &trace_id,
     )?;
 
-    let rolled = state.store.rollback_config(actor).await.map_err(|err| {
-        if matches!(err, crate::storage::StorageError::NotFound) {
-            ApiError::new(
-                ErrorCode::ResourceNotFound,
-                "No previous configuration version available to roll back to.",
-                "/api/v1/admin/config/rollback",
-                trace_id,
-            )
-        } else {
-            ApiError::new(
-                ErrorCode::InternalError,
-                "Failed to roll back configuration.",
-                "/api/v1/admin/config/rollback",
-                trace_id,
-            )
-        }
-    })?;
+    let _write_guard = state.config_write_lock.lock().await;
+    let rolled = state
+        .store
+        .rollback_config(actor, query.version)
+        .await
+        .map_err(|err| {
+            if matches!(err, crate::storage::StorageError::NotFound) {
+                ApiError::new(
+                    ErrorCode::ResourceNotFound,
+                    "No previous configuration version available to roll back to.",
+                    "/api/v1/admin/config/rollback",
+                    trace_id,
+                )
+            } else {
+                ApiError::new(
+                    ErrorCode::InternalError,
+                    "Failed to roll back configuration.",
+                    "/api/v1/admin/config/rollback",
+                    trace_id,
+                )
+            }
+        })?;
 
     publish_runtime_config(&state, rolled.clone()).await;
     Ok(Json(rolled).into_response())
@@ -1059,6 +1079,7 @@ pub async fn admin_patch_source(
         )
     })?;
 
+    let _write_guard = state.config_write_lock.lock().await;
     let current = state.config.read().await.clone();
     let candidate = current
         .apply_source_patch(source_id, &patch)
