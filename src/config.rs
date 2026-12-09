@@ -25,6 +25,7 @@ pub struct EnvConfig {
     pub db_path: String,
     pub admin_api_key: Option<String>,
     pub metrics_token: Option<String>,
+    pub webhook_secret: Option<String>,
     pub upstream_proxy_url: Option<String>,
     pub trusted_proxies: Vec<IpAddr>,
     pub log_format: String,
@@ -43,6 +44,10 @@ impl fmt::Debug for EnvConfig {
             .field(
                 "metrics_token",
                 &self.metrics_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "webhook_secret",
+                &self.webhook_secret.as_ref().map(|_| "[REDACTED]"),
             )
             .field(
                 "upstream_proxy_url",
@@ -104,6 +109,23 @@ impl EnvConfig {
             Err(_) => None,
         };
 
+        let webhook_secret = match std::env::var("USDTAPI_WEBHOOK_SECRET") {
+            Ok(raw) => {
+                let s = raw.trim().to_owned();
+                if s.is_empty() {
+                    None
+                } else if s.len() < 16 {
+                    return Err(format!(
+                        "USDTAPI_WEBHOOK_SECRET must be at least 16 bytes (got {})",
+                        s.len()
+                    ));
+                } else {
+                    Some(s)
+                }
+            }
+            Err(_) => None,
+        };
+
         let upstream_proxy_url = std::env::var("UPSTREAM_PROXY_URL")
             .ok()
             .map(|s| s.trim().to_owned())
@@ -131,6 +153,7 @@ impl EnvConfig {
             db_path,
             admin_api_key,
             metrics_token,
+            webhook_secret,
             upstream_proxy_url,
             trusted_proxies,
             log_format,
