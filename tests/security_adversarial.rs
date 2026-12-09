@@ -56,6 +56,7 @@ fn build_sec_app(admin_key: Option<&str>, burst: u32) -> axum::Router {
             db_path: ":memory:".to_owned(),
             admin_api_key: admin_key.map(ToOwned::to_owned),
             metrics_token: None,
+            webhook_secret: Some("super_secret_hmac_signing_key_32b".to_owned()),
             upstream_proxy_url: None,
             trusted_proxies: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
             log_format: "text".to_owned(),
@@ -388,4 +389,92 @@ async fn config_rollback_supports_explicit_version_query_param() {
     assert_eq!(rb.status(), StatusCode::OK);
     let rb_json = read_json(rb).await;
     assert_eq!(rb_json["sources"]["nobitex"]["poll_interval_sec"], 25);
+}
+
+#[tokio::test]
+async fn multi_asset_alerts_and_test_webhook_endpoint_enforce_auth_and_validation() {
+    let app = build_sec_app(Some(VALID_ADMIN_KEY), 30);
+
+    // 1. Reject quote currency unit `IRT` and unknown symbols with 400 UNSUPPORTED_ASSET
+    let bad_asset = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/alerts")
+                .header(header::AUTHORIZATION, format!("Bearer {VALID_ADMIN_KEY}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"asset":"NOT_A_REAL_ASSET","direction":"above","target_toman":500000}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_asset.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        read_json(bad_asset).await["error_code"],
+        "UNSUPPORTED_ASSET"
+    );
+
+    // 2. Create multi-asset alert for `geram18` (canonicalized to `GERAM18`)
+    let created = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/alerts")
+                .header(header::AUTHORIZATION, format!("Bearer {VALID_ADMIN_KEY}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"label":"18k watch","asset":"geram18","direction":"above","target_toman":25000000}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let created_json = read_json(created).await;
+    assert_eq!(created_json["asset"], "GERAM18");
+    let alert_id = created_json["id"].as_i64().unwrap();
+
+    // 3. Unauthenticated call to /api/v1/alerts/{id}/test -> 401
+    let unauth = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/v1/alerts/{alert_id}/test"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    // 4. Unknown alert id -> 404
+    let missing = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/alerts/999999/test")
+                .header(header::AUTHORIZATION, format!("Bearer {VALID_ADMIN_KEY}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+    // 5. Authenticated test delivery on existing log-only alert -> 200 OK with signed=true
+    let ok = app
+        .oneshot(
+            Request::post(format!("/api/v1/alerts/{alert_id}/test"))
+                .header(header::AUTHORIZATION, format!("Bearer {VALID_ADMIN_KEY}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), StatusCode::OK);
+    let ok_json = read_json(ok).await;
+    assert_eq!(ok_json["alert_id"], alert_id);
+    assert_eq!(ok_json["asset"], "GERAM18");
+    assert_eq!(ok_json["event"], "usdtapi.alert.test");
+    assert_eq!(ok_json["has_webhook"], false);
+    assert_eq!(ok_json["delivered"], false);
+    assert_eq!(ok_json["signed"], true);
 }
