@@ -11,7 +11,7 @@
 //!   Toman conversions, and emits SSE events.
 //! - RAII `Drop` guard on `manual_in_flight` prevents permanent lockups on cancel/timeout/panic.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::{Duration, Instant};
@@ -297,6 +297,8 @@ struct PollerInner {
     last_ton_toman: Option<i64>,
     /// Cross-tick temporal memory for V5 frozen-quote, V6 velocity, V9 drift, and V10 EWMA trust.
     quality_memory: QualityMemory,
+    /// Bounded 64-event replay ring supporting SSE `Last-Event-ID` reconnection catch-up.
+    event_ring: VecDeque<MarketStreamEvent>,
 }
 
 impl PollerInner {
@@ -448,6 +450,7 @@ impl MarketPoller {
                 last_good_crypto: Arc::from([]),
                 last_ton_toman: None,
                 quality_memory: QualityMemory::new(),
+                event_ring: VecDeque::with_capacity(64),
             }),
             manual_in_flight: AtomicBool::new(false),
             last_manual_poll_unix: AtomicI64::new(0),
@@ -665,6 +668,13 @@ impl MarketPoller {
 
         if let Some((snapshot, event)) = published {
             let ver = snapshot.version;
+            {
+                let mut inner = self.inner.lock().await;
+                if inner.event_ring.len() >= 64 {
+                    inner.event_ring.pop_front();
+                }
+                inner.event_ring.push_back(event.clone());
+            }
             let _ = self.snapshot_tx.send(snapshot);
             let _ = self.event_tx.send(event);
             (ver, polled_count)
@@ -739,6 +749,17 @@ impl MarketPoller {
             version,
             sources_polled,
         }
+    }
+
+    /// Return all buffered SSE events strictly newer than `last_event_id` (bounded at 64).
+    pub async fn replay_events_since(&self, last_event_id: u64) -> Vec<MarketStreamEvent> {
+        let inner = self.inner.lock().await;
+        inner
+            .event_ring
+            .iter()
+            .filter(|ev| ev.version > last_event_id)
+            .cloned()
+            .collect()
     }
 
     /// Collect raw un-filtered quotes currently cached across all USDT sources (for admin diagnostics).
