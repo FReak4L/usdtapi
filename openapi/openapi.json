@@ -2,9 +2,9 @@
   "openapi": "3.1.0",
   "info": {
     "title": "usdtapi",
-    "version": "0.1.0",
+    "version": "0.2.0",
     "summary": "Ultra-lean, high-performance Rust financial market & Iranian USDT aggregation REST + SSE API",
-    "description": "Clean-room Rust financial aggregation API combining 4 live Tier-1 direct Iranian exchanges (Nobitex, Wallex, Bitpin, OMPFinex), Tier-2 TGJU enrichment, TGJU Gold/Coin/Forex (ETag/304), and Binance Vision crypto feeds with a hardened MAD + log-return quality engine, RFC 9457 Problem Details errors, and hot-reloadable Runtime Configuration. Informational market aggregation only; not financial advice.",
+    "description": "Clean-room Rust financial aggregation API combining 4 live Tier-1 direct Iranian exchanges (Nobitex, Wallex, Bitpin, OMPFinex), Tier-2 TGJU enrichment, TGJU Gold/Coin/Forex (ETag/304), and Binance Vision crypto feeds with a hardened MAD + log-return quality engine, RFC 9457 Problem Details errors, SSRF-hardened webhooks, and hot-reloadable Runtime Configuration. Informational market aggregation only; not financial advice.",
     "license": {
       "name": "MIT",
       "identifier": "MIT"
@@ -36,7 +36,7 @@
       "MetricsBearer": {
         "type": "http",
         "scheme": "bearer",
-        "description": "Optional USDTAPI_METRICS_TOKEN protecting /metrics."
+        "description": "Optional USDTAPI_METRICS_TOKEN (>= 32 bytes if set) protecting /metrics."
       }
     },
     "schemas": {
@@ -90,7 +90,7 @@
       },
       "ResponseMeta": {
         "type": "object",
-        "required": ["version", "fetched_at_utc", "fetched_at_jalali", "age_sec", "freshness", "source_status", "disclaimer"],
+        "required": ["version", "fetched_at_utc", "fetched_at_jalali", "age_sec", "freshness", "source_status", "default_currency_unit", "disclaimer"],
         "properties": {
           "version": { "type": "integer" },
           "fetched_at_utc": { "type": "string", "format": "date-time" },
@@ -98,15 +98,20 @@
           "age_sec": { "type": "integer" },
           "freshness": { "type": "string", "enum": ["fresh", "stale", "degraded"] },
           "source_status": { "type": "string", "enum": ["ok", "partial", "degraded", "unavailable"] },
+          "default_currency_unit": { "type": "string", "enum": ["toman", "rial"] },
           "disclaimer": { "type": "string" }
         }
+      },
+      "QuorumTier": {
+        "type": "string",
+        "enum": ["full", "tier1_only", "tier2_only", "degraded"]
       },
       "UsdtStats": {
         "type": "object",
         "required": ["quorum_ok", "quorum_tier", "volatile", "trusted_count", "median_toman", "median_rial", "avg_toman", "best_buy_toman", "mad_pct", "band_pct", "log_dispersion_bps"],
         "properties": {
           "quorum_ok": { "type": "boolean" },
-          "quorum_tier": { "type": "string", "enum": ["full", "tier1_only", "degraded"] },
+          "quorum_tier": { "$ref": "#/components/schemas/QuorumTier" },
           "volatile": { "type": "boolean" },
           "trusted_count": { "type": "integer" },
           "tier1_count": { "type": "integer" },
@@ -131,12 +136,163 @@
           "log_dispersion_bps": { "type": "number" }
         }
       },
+      "TrustedExchange": {
+        "type": "object",
+        "required": ["slug", "name", "source", "tier", "ask_toman", "ask_rial", "deviation_pct", "log_deviation_bps", "flags"],
+        "properties": {
+          "slug": { "type": "string" },
+          "name": { "type": "string" },
+          "source": { "type": "string" },
+          "tier": { "type": "string", "enum": ["tier1_direct", "tier2_aggregator", "market_feed"] },
+          "ask_toman": { "type": "integer" },
+          "ask_rial": { "type": "integer" },
+          "bid_toman": { "type": ["integer", "null"] },
+          "bid_rial": { "type": ["integer", "null"] },
+          "deviation_pct": { "type": "number" },
+          "log_deviation_bps": { "type": "number" },
+          "stale_sec": { "type": ["integer", "null"] },
+          "flags": { "type": "array", "items": { "type": "string" } },
+          "url": { "type": "string" }
+        }
+      },
+      "UsdtSummaryResponse": {
+        "type": "object",
+        "required": ["meta", "stats"],
+        "properties": {
+          "meta": { "$ref": "#/components/schemas/ResponseMeta" },
+          "stats": { "$ref": "#/components/schemas/UsdtStats" }
+        }
+      },
+      "UsdtExchangesResponse": {
+        "type": "object",
+        "required": ["meta", "pagination", "exchanges"],
+        "properties": {
+          "meta": { "$ref": "#/components/schemas/ResponseMeta" },
+          "pagination": {
+            "type": "object",
+            "required": ["total", "limit", "offset", "has_more"],
+            "properties": {
+              "total": { "type": "integer" },
+              "limit": { "type": "integer" },
+              "offset": { "type": "integer" },
+              "has_more": { "type": "boolean" }
+            }
+          },
+          "exchanges": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/TrustedExchange" }
+          }
+        }
+      },
+      "UsdtTopResponse": {
+        "type": "object",
+        "required": ["meta", "best_buy", "best_sell"],
+        "properties": {
+          "meta": { "$ref": "#/components/schemas/ResponseMeta" },
+          "best_buy": { "type": "array", "items": { "$ref": "#/components/schemas/TrustedExchange" } },
+          "best_sell": { "type": "array", "items": { "$ref": "#/components/schemas/TrustedExchange" } }
+        }
+      },
+      "UsdtExcludedResponse": {
+        "type": "object",
+        "required": ["meta", "thresholds", "excluded", "bad_bids"],
+        "properties": {
+          "meta": { "$ref": "#/components/schemas/ResponseMeta" },
+          "thresholds": { "type": "object" },
+          "excluded": { "type": "array", "items": { "type": "object" } },
+          "bad_bids": { "type": "array", "items": { "type": "object" } }
+        }
+      },
+      "MarketsOverviewResponse": {
+        "type": "object",
+        "required": ["meta", "usdt", "crypto", "gold", "fiat"],
+        "properties": {
+          "meta": { "$ref": "#/components/schemas/ResponseMeta" },
+          "usdt": { "type": ["object", "null"] },
+          "crypto": { "type": "array", "items": { "type": "object" } },
+          "gold": { "type": "array", "items": { "type": "object" } },
+          "fiat": { "type": "array", "items": { "type": "object" } }
+        }
+      },
+      "AssetListResponse": {
+        "type": "object",
+        "required": ["meta", "count", "assets"],
+        "properties": {
+          "meta": { "$ref": "#/components/schemas/ResponseMeta" },
+          "count": { "type": "integer" },
+          "assets": { "type": "array", "items": { "type": "object" } }
+        }
+      },
+      "ConvertResponse": {
+        "type": "object",
+        "required": ["meta", "amount", "from", "to", "metric", "result_exact", "result_rounded_toman"],
+        "properties": {
+          "meta": { "$ref": "#/components/schemas/ResponseMeta" },
+          "amount": { "type": "number" },
+          "from": { "type": "string" },
+          "to": { "type": "string" },
+          "metric": { "type": "string" },
+          "result_exact": { "type": "number" },
+          "result_rounded_toman": { "type": ["integer", "null"] }
+        }
+      },
+      "DailyHistoryResponse": {
+        "type": "object",
+        "required": ["count", "digest_hour_tehran", "days"],
+        "properties": {
+          "count": { "type": "integer" },
+          "digest_hour_tehran": { "type": "integer" },
+          "days": { "type": "array", "items": { "type": "object" } }
+        }
+      },
+      "SamplesHistoryResponse": {
+        "type": "object",
+        "required": ["count", "samples"],
+        "properties": {
+          "count": { "type": "integer" },
+          "samples": { "type": "array", "items": { "type": "object" } }
+        }
+      },
+      "AlertRule": {
+        "type": "object",
+        "required": ["id", "label", "metric", "direction", "target_toman", "one_shot", "cooldown_sec", "active"],
+        "properties": {
+          "id": { "type": "integer" },
+          "label": { "type": "string" },
+          "metric": { "type": "string", "enum": ["median", "best_buy", "best_sell", "avg"] },
+          "direction": { "type": "string", "enum": ["above", "below"] },
+          "target_toman": { "type": "integer" },
+          "one_shot": { "type": "boolean" },
+          "cooldown_sec": { "type": "integer" },
+          "webhook_url": { "type": ["string", "null"] },
+          "active": { "type": "boolean" }
+        }
+      },
+      "AlertsListResponse": {
+        "type": "object",
+        "required": ["count", "alerts"],
+        "properties": {
+          "count": { "type": "integer" },
+          "alerts": { "type": "array", "items": { "$ref": "#/components/schemas/AlertRule" } }
+        }
+      },
       "SourcePatch": {
         "type": "object",
         "properties": {
           "enabled": { "type": "boolean" },
           "poll_interval_sec": { "type": "integer", "minimum": 15, "maximum": 3600 },
           "timeout_ms": { "type": "integer", "minimum": 1500, "maximum": 30000 }
+        }
+      },
+      "RuntimeConfig": {
+        "type": "object",
+        "required": ["version", "quality", "sources", "storage", "http"],
+        "properties": {
+          "version": { "type": "integer" },
+          "quality": { "type": "object" },
+          "sources": { "type": "object", "additionalProperties": { "$ref": "#/components/schemas/SourcePatch" } },
+          "storage": { "type": "object" },
+          "http": { "type": "object" }
         }
       },
       "RuntimeConfigPatch": {
@@ -160,6 +316,28 @@
           "cooldown_sec": { "type": "integer", "minimum": 30, "maximum": 86400, "default": 300 },
           "webhook_url": { "type": ["string", "null"], "format": "uri" }
         }
+      },
+      "HealthLiveResponse": {
+        "type": "object",
+        "required": ["status", "version", "time_utc", "time_jalali"],
+        "properties": {
+          "status": { "type": "string", "enum": ["alive"] },
+          "version": { "type": "string" },
+          "time_utc": { "type": "string", "format": "date-time" },
+          "time_jalali": { "type": "string" }
+        }
+      },
+      "HealthReadyResponse": {
+        "type": "object",
+        "required": ["status", "version", "snapshot_version", "freshness", "quorum_tier", "trusted_exchanges"],
+        "properties": {
+          "status": { "type": "string", "enum": ["ready"] },
+          "version": { "type": "string" },
+          "snapshot_version": { "type": "integer" },
+          "freshness": { "type": "string", "enum": ["fresh", "stale", "degraded"] },
+          "quorum_tier": { "$ref": "#/components/schemas/QuorumTier" },
+          "trusted_exchanges": { "type": "integer" }
+        }
       }
     },
     "responses": {
@@ -179,9 +357,13 @@
         "tags": ["USDT"],
         "summary": "Clean aggregated USDT/IRT summary",
         "responses": {
-          "200": { "description": "Aggregated USDT market summary with ETag and freshness headers" },
-          "304": { "description": "Not Modified (ETag matched If-None-Match)" },
+          "200": {
+            "description": "Aggregated USDT market summary with Weak ETag and freshness headers",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/UsdtSummaryResponse" } } }
+          },
+          "304": { "description": "Not Modified (scoped Weak ETag matched If-None-Match)" },
           "429": { "$ref": "#/components/responses/ProblemError" },
+          "500": { "$ref": "#/components/responses/ProblemError" },
           "503": { "$ref": "#/components/responses/ProblemError" }
         }
       }
@@ -200,9 +382,14 @@
           { "name": "offset", "in": "query", "schema": { "type": "integer", "minimum": 0 } }
         ],
         "responses": {
-          "200": { "description": "Paginated trusted exchange quotes" },
-          "304": { "description": "Not Modified" },
+          "200": {
+            "description": "Paginated trusted exchange quotes",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/UsdtExchangesResponse" } } }
+          },
+          "304": { "description": "Not Modified (query-scoped Weak ETag matched)" },
           "400": { "$ref": "#/components/responses/ProblemError" },
+          "429": { "$ref": "#/components/responses/ProblemError" },
+          "500": { "$ref": "#/components/responses/ProblemError" },
           "503": { "$ref": "#/components/responses/ProblemError" }
         }
       }
@@ -215,8 +402,14 @@
           { "name": "n", "in": "query", "schema": { "type": "integer", "minimum": 1, "maximum": 25, "default": 5 } }
         ],
         "responses": {
-          "200": { "description": "Top buy and sell exchanges" },
+          "200": {
+            "description": "Top buy and sell exchanges",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/UsdtTopResponse" } } }
+          },
+          "304": { "description": "Not Modified" },
           "400": { "$ref": "#/components/responses/ProblemError" },
+          "429": { "$ref": "#/components/responses/ProblemError" },
+          "500": { "$ref": "#/components/responses/ProblemError" },
           "503": { "$ref": "#/components/responses/ProblemError" }
         }
       }
@@ -226,7 +419,13 @@
         "tags": ["USDT"],
         "summary": "Transparent quality audit of excluded quotes, bad bids, and active thresholds",
         "responses": {
-          "200": { "description": "Excluded quotes and bad bids grouped with reason codes" },
+          "200": {
+            "description": "Excluded quotes and bad bids grouped with reason codes",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/UsdtExcludedResponse" } } }
+          },
+          "304": { "description": "Not Modified" },
+          "429": { "$ref": "#/components/responses/ProblemError" },
+          "500": { "$ref": "#/components/responses/ProblemError" },
           "503": { "$ref": "#/components/responses/ProblemError" }
         }
       }
@@ -236,8 +435,13 @@
         "tags": ["Markets"],
         "summary": "All-in-one market dashboard (USDT, Crypto, Gold/Coins, Forex)",
         "responses": {
-          "200": { "description": "Unified market overview" },
-          "304": { "description": "Not Modified" }
+          "200": {
+            "description": "Unified market overview",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/MarketsOverviewResponse" } } }
+          },
+          "304": { "description": "Not Modified" },
+          "429": { "$ref": "#/components/responses/ProblemError" },
+          "500": { "$ref": "#/components/responses/ProblemError" }
         }
       }
     },
@@ -245,21 +449,45 @@
       "get": {
         "tags": ["Markets"],
         "summary": "9 major cryptocurrencies (Binance Vision USD + exact Toman conversion)",
-        "responses": { "200": { "description": "Crypto assets list" } }
+        "responses": {
+          "200": {
+            "description": "Crypto assets list",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AssetListResponse" } } }
+          },
+          "304": { "description": "Not Modified" },
+          "429": { "$ref": "#/components/responses/ProblemError" },
+          "500": { "$ref": "#/components/responses/ProblemError" }
+        }
       }
     },
     "/api/v1/markets/gold": {
       "get": {
         "tags": ["Markets"],
         "summary": "8 Iranian gold and coin assets from TGJU (ETag/304 cached)",
-        "responses": { "200": { "description": "Gold and coin assets list" } }
+        "responses": {
+          "200": {
+            "description": "Gold and coin assets list",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AssetListResponse" } } }
+          },
+          "304": { "description": "Not Modified" },
+          "429": { "$ref": "#/components/responses/ProblemError" },
+          "500": { "$ref": "#/components/responses/ProblemError" }
+        }
       }
     },
     "/api/v1/markets/fiat": {
       "get": {
         "tags": ["Markets"],
         "summary": "7 free-market fiat currencies from TGJU (ETag/304 cached)",
-        "responses": { "200": { "description": "Fiat currency assets list" } }
+        "responses": {
+          "200": {
+            "description": "Fiat currency assets list",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AssetListResponse" } } }
+          },
+          "304": { "description": "Not Modified" },
+          "429": { "$ref": "#/components/responses/ProblemError" },
+          "500": { "$ref": "#/components/responses/ProblemError" }
+        }
       }
     },
     "/api/v1/convert": {
@@ -273,8 +501,13 @@
           { "name": "metric", "in": "query", "schema": { "type": "string", "enum": ["median", "best_buy", "best_sell", "avg"] } }
         ],
         "responses": {
-          "200": { "description": "Conversion calculation breakdown" },
+          "200": {
+            "description": "Conversion calculation breakdown",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ConvertResponse" } } }
+          },
           "400": { "$ref": "#/components/responses/ProblemError" },
+          "429": { "$ref": "#/components/responses/ProblemError" },
+          "500": { "$ref": "#/components/responses/ProblemError" },
           "503": { "$ref": "#/components/responses/ProblemError" }
         }
       }
@@ -287,8 +520,13 @@
           { "name": "days", "in": "query", "schema": { "type": "integer", "minimum": 1, "maximum": 365, "default": 7 } }
         ],
         "responses": {
-          "200": { "description": "Daily OHLC rollups" },
-          "400": { "$ref": "#/components/responses/ProblemError" }
+          "200": {
+            "description": "Daily OHLC rollups",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/DailyHistoryResponse" } } }
+          },
+          "400": { "$ref": "#/components/responses/ProblemError" },
+          "429": { "$ref": "#/components/responses/ProblemError" },
+          "500": { "$ref": "#/components/responses/ProblemError" }
         }
       }
     },
@@ -301,8 +539,13 @@
           { "name": "limit", "in": "query", "schema": { "type": "integer", "minimum": 1, "maximum": 500, "default": 100 } }
         ],
         "responses": {
-          "200": { "description": "Intraday samples" },
-          "400": { "$ref": "#/components/responses/ProblemError" }
+          "200": {
+            "description": "Intraday samples",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/SamplesHistoryResponse" } } }
+          },
+          "400": { "$ref": "#/components/responses/ProblemError" },
+          "429": { "$ref": "#/components/responses/ProblemError" },
+          "500": { "$ref": "#/components/responses/ProblemError" }
         }
       }
     },
@@ -311,7 +554,11 @@
         "tags": ["Streaming"],
         "summary": "Real-time Server-Sent Events (SSE) market & alert stream",
         "responses": {
-          "200": { "description": "text/event-stream with 15s keep-alive" },
+          "200": {
+            "description": "text/event-stream with 15s keep-alive and graceful shutdown termination",
+            "content": { "text/event-stream": { "schema": { "type": "string" } } }
+          },
+          "429": { "$ref": "#/components/responses/ProblemError" },
           "503": { "$ref": "#/components/responses/ProblemError" }
         }
       }
@@ -322,9 +569,14 @@
         "security": [{ "AdminBearer": [] }],
         "summary": "List persisted crossing alert rules",
         "responses": {
-          "200": { "description": "Alert rules" },
+          "200": {
+            "description": "Alert rules",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AlertsListResponse" } } }
+          },
           "401": { "$ref": "#/components/responses/ProblemError" },
-          "403": { "$ref": "#/components/responses/ProblemError" }
+          "403": { "$ref": "#/components/responses/ProblemError" },
+          "429": { "$ref": "#/components/responses/ProblemError" },
+          "500": { "$ref": "#/components/responses/ProblemError" }
         }
       },
       "post": {
@@ -336,12 +588,17 @@
           "content": { "application/json": { "schema": { "$ref": "#/components/schemas/CreateAlertRequest" } } }
         },
         "responses": {
-          "201": { "description": "Alert created" },
+          "201": {
+            "description": "Alert created",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AlertRule" } } }
+          },
           "400": { "$ref": "#/components/responses/ProblemError" },
           "401": { "$ref": "#/components/responses/ProblemError" },
           "403": { "$ref": "#/components/responses/ProblemError" },
           "413": { "$ref": "#/components/responses/ProblemError" },
-          "422": { "$ref": "#/components/responses/ProblemError" }
+          "422": { "$ref": "#/components/responses/ProblemError" },
+          "429": { "$ref": "#/components/responses/ProblemError" },
+          "500": { "$ref": "#/components/responses/ProblemError" }
         }
       }
     },
@@ -355,7 +612,12 @@
         ],
         "responses": {
           "204": { "description": "Alert deleted" },
-          "404": { "$ref": "#/components/responses/ProblemError" }
+          "400": { "$ref": "#/components/responses/ProblemError" },
+          "401": { "$ref": "#/components/responses/ProblemError" },
+          "403": { "$ref": "#/components/responses/ProblemError" },
+          "404": { "$ref": "#/components/responses/ProblemError" },
+          "429": { "$ref": "#/components/responses/ProblemError" },
+          "500": { "$ref": "#/components/responses/ProblemError" }
         }
       }
     },
@@ -365,9 +627,14 @@
         "security": [{ "AdminBearer": [] }],
         "summary": "Read active Runtime Configuration",
         "responses": {
-          "200": { "description": "Active RuntimeConfig" },
+          "200": {
+            "description": "Active RuntimeConfig",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RuntimeConfig" } } }
+          },
           "401": { "$ref": "#/components/responses/ProblemError" },
-          "403": { "$ref": "#/components/responses/ProblemError" }
+          "403": { "$ref": "#/components/responses/ProblemError" },
+          "429": { "$ref": "#/components/responses/ProblemError" },
+          "500": { "$ref": "#/components/responses/ProblemError" }
         }
       },
       "patch": {
@@ -382,11 +649,17 @@
           "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RuntimeConfigPatch" } } }
         },
         "responses": {
-          "200": { "description": "Updated (or dry-run preview) RuntimeConfig" },
+          "200": {
+            "description": "Updated (or dry-run preview) RuntimeConfig",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RuntimeConfig" } } }
+          },
+          "400": { "$ref": "#/components/responses/ProblemError" },
           "401": { "$ref": "#/components/responses/ProblemError" },
           "403": { "$ref": "#/components/responses/ProblemError" },
           "413": { "$ref": "#/components/responses/ProblemError" },
-          "422": { "$ref": "#/components/responses/ProblemError" }
+          "422": { "$ref": "#/components/responses/ProblemError" },
+          "429": { "$ref": "#/components/responses/ProblemError" },
+          "500": { "$ref": "#/components/responses/ProblemError" }
         }
       }
     },
@@ -395,17 +668,37 @@
         "tags": ["Admin"],
         "security": [{ "AdminBearer": [] }],
         "summary": "Reset Runtime Configuration to safe factory defaults",
-        "responses": { "200": { "description": "Reset RuntimeConfig persisted" } }
+        "responses": {
+          "200": {
+            "description": "Reset RuntimeConfig persisted",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RuntimeConfig" } } }
+          },
+          "401": { "$ref": "#/components/responses/ProblemError" },
+          "403": { "$ref": "#/components/responses/ProblemError" },
+          "429": { "$ref": "#/components/responses/ProblemError" },
+          "500": { "$ref": "#/components/responses/ProblemError" }
+        }
       }
     },
     "/api/v1/admin/config/rollback": {
       "post": {
         "tags": ["Admin"],
         "security": [{ "AdminBearer": [] }],
-        "summary": "Roll back Runtime Configuration to the immediately preceding persisted version",
+        "summary": "Roll back Runtime Configuration to a specific persisted version or the immediately preceding version",
+        "parameters": [
+          { "name": "version", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1 }, "description": "Optional target config version to restore." }
+        ],
         "responses": {
-          "200": { "description": "Rolled-back RuntimeConfig" },
-          "404": { "$ref": "#/components/responses/ProblemError" }
+          "200": {
+            "description": "Rolled-back RuntimeConfig",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RuntimeConfig" } } }
+          },
+          "400": { "$ref": "#/components/responses/ProblemError" },
+          "401": { "$ref": "#/components/responses/ProblemError" },
+          "403": { "$ref": "#/components/responses/ProblemError" },
+          "404": { "$ref": "#/components/responses/ProblemError" },
+          "429": { "$ref": "#/components/responses/ProblemError" },
+          "500": { "$ref": "#/components/responses/ProblemError" }
         }
       }
     },
@@ -417,7 +710,28 @@
         "parameters": [
           { "name": "limit", "in": "query", "schema": { "type": "integer", "minimum": 1, "maximum": 200, "default": 50 } }
         ],
-        "responses": { "200": { "description": "Audit log entries" } }
+        "responses": {
+          "200": {
+            "description": "Audit log entries",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["count", "entries"],
+                  "properties": {
+                    "count": { "type": "integer" },
+                    "entries": { "type": "array", "items": { "type": "object" } }
+                  }
+                }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/ProblemError" },
+          "401": { "$ref": "#/components/responses/ProblemError" },
+          "403": { "$ref": "#/components/responses/ProblemError" },
+          "429": { "$ref": "#/components/responses/ProblemError" },
+          "500": { "$ref": "#/components/responses/ProblemError" }
+        }
       }
     },
     "/api/v1/admin/sources": {
@@ -425,7 +739,26 @@
         "tags": ["Admin"],
         "security": [{ "AdminBearer": [] }],
         "summary": "Inspect per-source schedule, latency, ETag hits, and circuit breaker state",
-        "responses": { "200": { "description": "Per-source runtime diagnostics" } }
+        "responses": {
+          "200": {
+            "description": "Per-source runtime diagnostics",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["sources"],
+                  "properties": {
+                    "sources": { "type": "array", "items": { "type": "object" } }
+                  }
+                }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/ProblemError" },
+          "403": { "$ref": "#/components/responses/ProblemError" },
+          "429": { "$ref": "#/components/responses/ProblemError" },
+          "500": { "$ref": "#/components/responses/ProblemError" }
+        }
       }
     },
     "/api/v1/admin/sources/{id}": {
@@ -441,9 +774,30 @@
           "content": { "application/json": { "schema": { "$ref": "#/components/schemas/SourcePatch" } } }
         },
         "responses": {
-          "200": { "description": "Updated source schedule" },
+          "200": {
+            "description": "Updated source schedule",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["source", "version", "schedule"],
+                  "properties": {
+                    "source": { "type": "string" },
+                    "version": { "type": "integer" },
+                    "schedule": { "$ref": "#/components/schemas/SourcePatch" }
+                  }
+                }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/ProblemError" },
+          "401": { "$ref": "#/components/responses/ProblemError" },
+          "403": { "$ref": "#/components/responses/ProblemError" },
           "404": { "$ref": "#/components/responses/ProblemError" },
-          "422": { "$ref": "#/components/responses/ProblemError" }
+          "413": { "$ref": "#/components/responses/ProblemError" },
+          "422": { "$ref": "#/components/responses/ProblemError" },
+          "429": { "$ref": "#/components/responses/ProblemError" },
+          "500": { "$ref": "#/components/responses/ProblemError" }
         }
       }
     },
@@ -453,8 +807,27 @@
         "security": [{ "AdminBearer": [] }],
         "summary": "Trigger a singleflight cooldown-guarded manual upstream refresh",
         "responses": {
-          "200": { "description": "Manual poll completed" },
-          "409": { "$ref": "#/components/responses/ProblemError" }
+          "200": {
+            "description": "Manual poll completed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["status", "version", "sources_polled"],
+                  "properties": {
+                    "status": { "type": "string" },
+                    "version": { "type": "integer" },
+                    "sources_polled": { "type": "integer" }
+                  }
+                }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/ProblemError" },
+          "403": { "$ref": "#/components/responses/ProblemError" },
+          "409": { "$ref": "#/components/responses/ProblemError" },
+          "429": { "$ref": "#/components/responses/ProblemError" },
+          "500": { "$ref": "#/components/responses/ProblemError" }
         }
       }
     },
@@ -463,14 +836,39 @@
         "tags": ["Admin"],
         "security": [{ "AdminBearer": [] }],
         "summary": "Inspect unfiltered raw quotes cached across USDT sources",
-        "responses": { "200": { "description": "Raw quotes array" } }
+        "responses": {
+          "200": {
+            "description": "Raw quotes array",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["count", "quotes"],
+                  "properties": {
+                    "count": { "type": "integer" },
+                    "quotes": { "type": "array", "items": { "type": "object" } }
+                  }
+                }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/ProblemError" },
+          "403": { "$ref": "#/components/responses/ProblemError" },
+          "429": { "$ref": "#/components/responses/ProblemError" },
+          "500": { "$ref": "#/components/responses/ProblemError" }
+        }
       }
     },
     "/health/live": {
       "get": {
         "tags": ["Operations"],
         "summary": "Liveness probe (zero DB/upstream I/O)",
-        "responses": { "200": { "description": "Server runtime is alive" } }
+        "responses": {
+          "200": {
+            "description": "Server runtime is alive",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/HealthLiveResponse" } } }
+          }
+        }
       }
     },
     "/health/ready": {
@@ -478,7 +876,11 @@
         "tags": ["Operations"],
         "summary": "Readiness probe verifying SQLite responsiveness and USDT quorum",
         "responses": {
-          "200": { "description": "Ready to serve traffic" },
+          "200": {
+            "description": "Ready to serve traffic",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/HealthReadyResponse" } } }
+          },
+          "500": { "$ref": "#/components/responses/ProblemError" },
           "503": { "$ref": "#/components/responses/ProblemError" }
         }
       }
@@ -489,8 +891,12 @@
         "security": [{ "MetricsBearer": [] }],
         "summary": "Prometheus Exposition Format 0.0.4 metrics with logarithmic latency histograms",
         "responses": {
-          "200": { "description": "text/plain Prometheus metrics" },
-          "401": { "$ref": "#/components/responses/ProblemError" }
+          "200": {
+            "description": "text/plain Prometheus metrics",
+            "content": { "text/plain; version=0.0.4": { "schema": { "type": "string" } } }
+          },
+          "401": { "$ref": "#/components/responses/ProblemError" },
+          "429": { "$ref": "#/components/responses/ProblemError" }
         }
       }
     },
@@ -498,14 +904,26 @@
       "get": {
         "tags": ["Operations"],
         "summary": "Embedded OpenAPI 3.1.0 schema",
-        "responses": { "200": { "description": "OpenAPI 3.1.0 JSON" } }
+        "responses": {
+          "200": {
+            "description": "OpenAPI 3.1.0 JSON",
+            "content": { "application/json": { "schema": { "type": "object" } } }
+          },
+          "429": { "$ref": "#/components/responses/ProblemError" }
+        }
       }
     },
     "/docs": {
       "get": {
         "tags": ["Operations"],
-        "summary": "Interactive Scalar OpenAPI 3.1 documentation UI",
-        "responses": { "200": { "description": "HTML documentation UI" } }
+        "summary": "Interactive Scalar OpenAPI 3.1 documentation UI (pinned version + strict CSP)",
+        "responses": {
+          "200": {
+            "description": "HTML documentation UI",
+            "content": { "text/html": { "schema": { "type": "string" } } }
+          },
+          "429": { "$ref": "#/components/responses/ProblemError" }
+        }
       }
     }
   }

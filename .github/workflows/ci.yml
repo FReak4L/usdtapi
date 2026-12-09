@@ -19,37 +19,40 @@ jobs:
     name: Format, Clippy (Pedantic), & Test
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           components: rustfmt, clippy
 
       - name: Cache Cargo registry and target
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Check formatting
         run: cargo fmt --all -- --check
 
-      - name: Run Clippy (pedantic, deny warnings)
-        run: cargo clippy --all-targets -- -D warnings
+      - name: Run Clippy (pedantic, deny warnings, locked)
+        run: cargo clippy --locked --all-targets -- -D warnings
 
-      - name: Run unit, integration, and OpenAPI contract tests
-        run: cargo test --all-targets
+      - name: Run unit, integration, adversarial security, and OpenAPI contract tests
+        run: cargo test --locked --all-targets
 
   supply-chain-and-secrets:
     name: Supply Chain (cargo-deny) & Secrets (gitleaks)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
+          persist-credentials: false
 
-      - name: cargo-deny license, ban & advisory audit
-        uses: EmbarkStudios/cargo-deny-action@v2
+      - name: cargo-deny license, ban, yanked & advisory audit
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
 
       - name: Gitleaks secret scan
-        uses: gitleaks/gitleaks-action@v2
+        uses: gitleaks/gitleaks-action@ff98106e4c7b2bc287b24eaf42907196329070c7 # v2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
