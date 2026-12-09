@@ -1,0 +1,78 @@
+apiVersion: serving.knative.dev/v1
+kind: Service
+metadata:
+  name: usdtapi
+  labels:
+    app.kubernetes.io/name: usdtapi
+    app.kubernetes.io/component: api
+  annotations:
+    run.googleapis.com/ingress: all
+    run.googleapis.com/launch-stage: GA
+spec:
+  template:
+    metadata:
+      annotations:
+        # Gen2 supports full Linux syscall compatibility and fast tmpfs `/tmp` SQLite WAL
+        run.googleapis.com/execution-environment: gen2
+        # Scale-to-zero free-tier friendly; cap at 1 instance for coherent in-memory rate limits
+        autoscaling.knative.dev/minScale: "0"
+        autoscaling.knative.dev/maxScale: "1"
+        run.googleapis.com/cpu-throttling: "false"
+    spec:
+      containerConcurrency: 80
+      # 3600s (60 min) allows long-lived `/api/v1/stream` SSE subscribers
+      timeoutSeconds: 3600
+      containers:
+        - name: usdtapi
+          # Replace with your Artifact Registry image built from serverless/cloud-run/Dockerfile
+          image: REGION-docker.pkg.dev/PROJECT_ID/usdtapi/usdtapi:0.3.0
+          ports:
+            - name: http1
+              containerPort: 8080
+          resources:
+            limits:
+              cpu: "1000m"
+              memory: 256Mi
+          env:
+            - name: USDTAPI_DB_PATH
+              value: /tmp/usdtapi.db
+            - name: USDTAPI_LOG_FORMAT
+              value: json
+            - name: RUST_LOG
+              value: usdtapi=info,tower_http=info
+            # Optional Secret Manager bindings (never hardcode secrets in YAML):
+            # - name: USDTAPI_ADMIN_API_KEY
+            #   valueFrom:
+            #     secretKeyRef:
+            #       name: usdtapi-admin-api-key
+            #       key: latest
+            # - name: USDTAPI_METRICS_TOKEN
+            #   valueFrom:
+            #     secretKeyRef:
+            #       name: usdtapi-metrics-token
+            #       key: latest
+            # - name: USDTAPI_WEBHOOK_SECRET
+            #   valueFrom:
+            #     secretKeyRef:
+            #       name: usdtapi-webhook-secret
+            #       key: latest
+            # - name: UPSTREAM_PROXY_URL
+            #   valueFrom:
+            #     secretKeyRef:
+            #       name: usdtapi-upstream-proxy-url
+            #       key: latest
+          startupProbe:
+            httpGet:
+              path: /health/live
+              port: 8080
+            initialDelaySeconds: 1
+            periodSeconds: 3
+            timeoutSeconds: 2
+            failureThreshold: 10
+          livenessProbe:
+            httpGet:
+              path: /health/live
+              port: 8080
+            periodSeconds: 30
+            timeoutSeconds: 3
+            failureThreshold: 3
