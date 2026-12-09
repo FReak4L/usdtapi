@@ -548,9 +548,10 @@ async fn extractor_and_method_rejections_return_rfc9457_problem_json() {
         "INVALID_QUERY_PARAM"
     );
 
-    // Unsupported HTTP method DELETE /api/v1/usdt -> RFC 9457 405
+    // Unsupported HTTP method POST /api/v1/usdt -> RFC 9457 405 WITH preserved Allow header
     let bad_method = app
-        .oneshot(Request::delete("/api/v1/usdt").body(Body::empty()).unwrap())
+        .clone()
+        .oneshot(Request::post("/api/v1/usdt").body(Body::empty()).unwrap())
         .await
         .unwrap();
     assert_eq!(bad_method.status(), StatusCode::METHOD_NOT_ALLOWED);
@@ -563,6 +564,66 @@ async fn extractor_and_method_rejections_return_rfc9457_problem_json() {
             .unwrap(),
         "application/problem+json; charset=utf-8"
     );
+    let allow = bad_method
+        .headers()
+        .get(header::ALLOW)
+        .expect("405 MUST preserve Allow header per RFC 9110 §15.5.6")
+        .to_str()
+        .unwrap();
+    assert!(
+        allow.contains("GET"),
+        "expected Allow header to list GET, got: {allow}"
+    );
+    let bad_method_json = read_json(bad_method).await;
+    assert_eq!(bad_method_json["error_code"], "METHOD_NOT_ALLOWED");
+    assert_eq!(bad_method_json["status"], 405);
+
+    // Bad Content-Type on JSON endpoint -> RFC 9457 415 UNSUPPORTED_MEDIA_TYPE
+    let bad_ct = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/convert/batch")
+                .header(header::CONTENT_TYPE, "text/plain")
+                .body(Body::from(r#"{"items":[]}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_ct.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    let bad_ct_json = read_json(bad_ct).await;
+    assert_eq!(bad_ct_json["error_code"], "UNSUPPORTED_MEDIA_TYPE");
+    assert_eq!(bad_ct_json["status"], 415);
+
+    // Malformed JSON syntax -> RFC 9457 422 MALFORMED_JSON
+    let bad_syntax = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/convert/batch")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from("{not-valid-json"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_syntax.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let bad_syntax_json = read_json(bad_syntax).await;
+    assert_eq!(bad_syntax_json["error_code"], "MALFORMED_JSON");
+    assert_eq!(bad_syntax_json["status"], 422);
+
+    // Invalid JSON schema/data -> RFC 9457 422 MALFORMED_JSON
+    let bad_data = app
+        .oneshot(
+            Request::post("/api/v1/convert/batch")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"items":"not-an-array"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_data.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let bad_data_json = read_json(bad_data).await;
+    assert_eq!(bad_data_json["error_code"], "MALFORMED_JSON");
+    assert_eq!(bad_data_json["status"], 422);
 }
 
 #[tokio::test]
