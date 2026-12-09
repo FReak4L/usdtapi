@@ -4,7 +4,7 @@
     "title": "usdtapi",
     "version": "0.3.1",
     "summary": "Ultra-lean, high-performance Rust financial market & Iranian USDT aggregation REST + SSE API",
-    "description": "Clean-room Rust financial aggregation API combining 11 live Tier-1 direct Iranian exchanges (Nobitex, Wallex, Bitpin, OMPFinex, Tabdeal, Exir, Bit24, TetherLand, AbanTether, OK-EX, Sarmayex), Tier-2 TGJU enrichment, 108+ verified crypto/gold/coin/fiat assets (Binance Vision + TGJU ETag/304), a 10-stage composable validator & net-of-fee arbitrage engine, flexible v1 REST + smart SSE streaming, RFC 9457 Problem Details errors, pure-Rust HMAC-SHA256 SSRF-hardened webhooks, and hot-reloadable Runtime Configuration. Informational market aggregation only; not financial advice.",
+    "description": "Clean-room Rust financial aggregation API combining 11 live Tier-1 direct Iranian exchanges (7 Orderbooks: Nobitex, Wallex, Bitpin, OMPFinex, Tabdeal, Exir, Bit24 Pro + 4 OTC/Brokers: TetherLand, AbanTether, OK-EX, Sarmayex), Tier-2 TGJU enrichment, 109 built-in verified assets (1 USDT consensus + 41 crypto + 31 gold/coin + 36 fiat via Binance Vision & TGJU ETag/304 + custom watchlist), a 10-stage composable validator & net-of-fee arbitrage engine, flexible v1 REST + smart SSE streaming, RFC 9457 Problem Details errors, pure-Rust HMAC-SHA256 SSRF-hardened webhooks, and hot-reloadable Runtime Configuration. Informational market aggregation only; not financial advice.",
     "license": {
       "name": "MIT",
       "identifier": "MIT"
@@ -63,6 +63,60 @@
           "INTERNAL_ERROR"
         ]
       },
+      "SourceId": {
+        "type": "string",
+        "enum": [
+          "nobitex",
+          "wallex",
+          "bitpin",
+          "ompfinex",
+          "tabdeal",
+          "exir",
+          "bit24",
+          "tetherland",
+          "abantether",
+          "okex",
+          "sarmayex",
+          "tgju_usdt",
+          "tgju_market",
+          "binance_vision"
+        ]
+      },
+      "SourceTier": {
+        "type": "string",
+        "enum": ["tier1_direct", "tier2_aggregator", "market_feed"]
+      },
+      "ExchangeKind": {
+        "type": "string",
+        "enum": ["orderbook", "otc_broker", "aggregator", "market_feed"]
+      },
+      "QuoteFlag": {
+        "type": "string",
+        "enum": [
+          "unit_rescaled_ask",
+          "unit_rescaled_bid",
+          "future_skew_clamped",
+          "delayed",
+          "bad_bid_dropped",
+          "allowlisted",
+          "frozen_warning",
+          "zero_spread",
+          "out_of_24h_range",
+          "phantom_bid_dropped",
+          "otc_weighted"
+        ]
+      },
+      "ExclusionReason": {
+        "type": "string",
+        "enum": [
+          "BLOCKED",
+          "NO_QUOTE",
+          "STALE",
+          "OUTLIER",
+          "FROZEN_QUOTE",
+          "VELOCITY_SPIKE"
+        ]
+      },
       "ValidationViolation": {
         "type": "object",
         "required": ["field", "reason"],
@@ -102,7 +156,7 @@
           "age_sec": { "type": "integer" },
           "freshness": { "type": "string", "enum": ["fresh", "stale", "degraded"] },
           "source_status": { "type": "string", "enum": ["ok", "partial", "degraded", "unavailable"] },
-          "default_currency_unit": { "type": "string", "enum": ["toman", "rial"] },
+          "default_currency_unit": { "type": "string", "enum": ["IRT", "IRR"] },
           "disclaimer": { "type": "string" }
         }
       },
@@ -110,9 +164,45 @@
         "type": "string",
         "enum": ["full", "tier1_only", "tier2_only", "degraded"]
       },
+      "Pagination": {
+        "type": "object",
+        "required": ["total", "limit", "offset", "has_more"],
+        "properties": {
+          "total": { "type": "integer", "minimum": 0 },
+          "limit": { "type": "integer", "minimum": 1 },
+          "offset": { "type": "integer", "minimum": 0 },
+          "has_more": { "type": "boolean" }
+        }
+      },
       "UsdtStats": {
         "type": "object",
-        "required": ["quorum_ok", "quorum_tier", "volatile", "trusted_count", "median_toman", "median_rial", "avg_toman", "best_buy_toman", "mad_pct", "band_pct", "log_dispersion_bps"],
+        "required": [
+          "quorum_ok",
+          "quorum_tier",
+          "volatile",
+          "trusted_count",
+          "tier1_count",
+          "tier2_count",
+          "excluded_count",
+          "bad_bid_count",
+          "delayed_count",
+          "min_trusted_required",
+          "median_toman",
+          "median_rial",
+          "avg_toman",
+          "min_ask_toman",
+          "max_ask_toman",
+          "best_buy_toman",
+          "best_buy_exchange",
+          "best_sell_toman",
+          "best_sell_exchange",
+          "spread_toman",
+          "spread_pct",
+          "mad_pct",
+          "band_pct",
+          "log_dispersion_bps",
+          "quorum_drift"
+        ],
         "properties": {
           "quorum_ok": { "type": "boolean" },
           "quorum_tier": { "$ref": "#/components/schemas/QuorumTier" },
@@ -137,26 +227,229 @@
           "spread_pct": { "type": ["number", "null"] },
           "mad_pct": { "type": "number" },
           "band_pct": { "type": "number" },
-          "log_dispersion_bps": { "type": "number" }
+          "log_dispersion_bps": { "type": "number" },
+          "quorum_drift": { "type": "boolean" }
         }
       },
       "TrustedExchange": {
         "type": "object",
-        "required": ["slug", "name", "source", "tier", "ask_toman", "ask_rial", "deviation_pct", "log_deviation_bps", "flags"],
+        "required": [
+          "slug",
+          "name",
+          "source",
+          "tier",
+          "exchange_kind",
+          "trust_score",
+          "ask_toman",
+          "ask_rial",
+          "bid_toman",
+          "bid_rial",
+          "spread_toman",
+          "spread_pct",
+          "high_toman",
+          "low_toman",
+          "change_24h_pct",
+          "dev_pct",
+          "log_dev_bps",
+          "modified_z_score",
+          "stale_minutes",
+          "quoted_at_utc",
+          "quoted_at_jalali",
+          "flags",
+          "url"
+        ],
         "properties": {
           "slug": { "type": "string" },
           "name": { "type": "string" },
-          "source": { "type": "string" },
-          "tier": { "type": "string", "enum": ["tier1_direct", "tier2_aggregator", "market_feed"] },
+          "source": { "$ref": "#/components/schemas/SourceId" },
+          "tier": { "$ref": "#/components/schemas/SourceTier" },
+          "exchange_kind": { "$ref": "#/components/schemas/ExchangeKind" },
+          "trust_score": { "type": "number", "minimum": 0, "maximum": 100 },
           "ask_toman": { "type": "integer" },
           "ask_rial": { "type": "integer" },
           "bid_toman": { "type": ["integer", "null"] },
           "bid_rial": { "type": ["integer", "null"] },
-          "deviation_pct": { "type": "number" },
-          "log_deviation_bps": { "type": "number" },
-          "stale_sec": { "type": ["integer", "null"] },
-          "flags": { "type": "array", "items": { "type": "string" } },
+          "spread_toman": { "type": ["integer", "null"] },
+          "spread_pct": { "type": ["number", "null"] },
+          "high_toman": { "type": ["integer", "null"] },
+          "low_toman": { "type": ["integer", "null"] },
+          "change_24h_pct": { "type": ["number", "null"] },
+          "dev_pct": { "type": "number" },
+          "log_dev_bps": { "type": "number" },
+          "modified_z_score": { "type": "number" },
+          "stale_minutes": { "type": "integer" },
+          "quoted_at_utc": { "type": ["string", "null"], "format": "date-time" },
+          "quoted_at_jalali": { "type": ["string", "null"] },
+          "flags": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/QuoteFlag" }
+          },
           "url": { "type": "string" }
+        }
+      },
+      "ExcludedExchange": {
+        "type": "object",
+        "required": [
+          "slug",
+          "name",
+          "source",
+          "raw_ask_toman",
+          "raw_bid_toman",
+          "reason",
+          "detail",
+          "stale_minutes",
+          "dev_pct",
+          "modified_z_score"
+        ],
+        "properties": {
+          "slug": { "type": "string" },
+          "name": { "type": "string" },
+          "source": { "$ref": "#/components/schemas/SourceId" },
+          "raw_ask_toman": { "type": "integer" },
+          "raw_bid_toman": { "type": "integer" },
+          "reason": { "$ref": "#/components/schemas/ExclusionReason" },
+          "detail": { "type": "string" },
+          "stale_minutes": { "type": ["integer", "null"] },
+          "dev_pct": { "type": ["number", "null"] },
+          "modified_z_score": { "type": ["number", "null"] }
+        }
+      },
+      "BadBidExchange": {
+        "type": "object",
+        "required": ["slug", "name", "source", "ask_toman", "raw_bid_toman", "spread_pct", "detail"],
+        "properties": {
+          "slug": { "type": "string" },
+          "name": { "type": "string" },
+          "source": { "$ref": "#/components/schemas/SourceId" },
+          "ask_toman": { "type": "integer" },
+          "raw_bid_toman": { "type": "integer" },
+          "spread_pct": { "type": "number" },
+          "detail": { "type": "string" }
+        }
+      },
+      "ValidatorStageStats": {
+        "type": "object",
+        "required": ["id", "phase", "inspected", "passed", "flagged", "rejected"],
+        "properties": {
+          "id": { "type": "string" },
+          "phase": { "type": "string" },
+          "inspected": { "type": "integer", "minimum": 0 },
+          "passed": { "type": "integer", "minimum": 0 },
+          "flagged": { "type": "integer", "minimum": 0 },
+          "rejected": { "type": "integer", "minimum": 0 }
+        }
+      },
+      "ArbitrageOpportunity": {
+        "type": "object",
+        "required": [
+          "buy_slug",
+          "buy_exchange",
+          "buy_ask_toman",
+          "sell_slug",
+          "sell_exchange",
+          "sell_bid_toman",
+          "gross_spread_toman",
+          "gross_bps",
+          "net_bps",
+          "assumed_fee_bps"
+        ],
+        "properties": {
+          "buy_slug": { "type": "string" },
+          "buy_exchange": { "type": "string" },
+          "buy_ask_toman": { "type": "integer" },
+          "sell_slug": { "type": "string" },
+          "sell_exchange": { "type": "string" },
+          "sell_bid_toman": { "type": "integer" },
+          "gross_spread_toman": { "type": "integer" },
+          "gross_bps": { "type": "number" },
+          "net_bps": { "type": "number" },
+          "assumed_fee_bps": { "type": "number" }
+        }
+      },
+      "SourceHealth": {
+        "type": "object",
+        "required": [
+          "id",
+          "tier",
+          "enabled",
+          "poll_interval_sec",
+          "timeout_ms",
+          "circuit_state",
+          "consecutive_failures",
+          "last_success_unix",
+          "last_success_utc",
+          "last_error",
+          "last_latency_ms",
+          "last_quote_count",
+          "etag_hits",
+          "next_retry_unix"
+        ],
+        "properties": {
+          "id": { "$ref": "#/components/schemas/SourceId" },
+          "tier": { "$ref": "#/components/schemas/SourceTier" },
+          "enabled": { "type": "boolean" },
+          "poll_interval_sec": { "type": "integer" },
+          "timeout_ms": { "type": "integer" },
+          "circuit_state": { "type": "string", "enum": ["closed", "open", "half_open"] },
+          "consecutive_failures": { "type": "integer" },
+          "last_success_unix": { "type": ["integer", "null"] },
+          "last_success_utc": { "type": ["string", "null"], "format": "date-time" },
+          "last_error": { "type": ["string", "null"] },
+          "last_latency_ms": { "type": ["integer", "null"] },
+          "last_quote_count": { "type": "integer" },
+          "etag_hits": { "type": "integer" },
+          "next_retry_unix": { "type": ["integer", "null"] }
+        }
+      },
+      "QualityParams": {
+        "type": "object",
+        "required": [
+          "dev_tolerance_pct",
+          "mad_multiplier",
+          "max_band_pct",
+          "max_stale_minutes",
+          "stale_warn_minutes",
+          "max_future_skew_minutes",
+          "max_spread_pct",
+          "min_trusted",
+          "blocklist",
+          "allowlist",
+          "max_frozen_polls",
+          "max_velocity_bps",
+          "default_arb_fee_bps"
+        ],
+        "properties": {
+          "dev_tolerance_pct": { "type": "number", "minimum": 0.5, "maximum": 15.0 },
+          "mad_multiplier": { "type": "number", "minimum": 1.5, "maximum": 10.0 },
+          "max_band_pct": { "type": "number", "minimum": 3.0, "maximum": 25.0 },
+          "max_stale_minutes": { "type": "integer", "minimum": 5, "maximum": 4320 },
+          "stale_warn_minutes": { "type": "integer", "minimum": 1, "maximum": 1440 },
+          "max_future_skew_minutes": { "type": "integer", "minimum": 1, "maximum": 120 },
+          "max_spread_pct": { "type": "number", "minimum": 0.5, "maximum": 25.0 },
+          "min_trusted": { "type": "integer", "minimum": 1, "maximum": 30 },
+          "blocklist": { "type": "array", "items": { "type": "string" }, "maxItems": 200 },
+          "allowlist": { "type": "array", "items": { "type": "string" }, "maxItems": 200 },
+          "max_frozen_polls": { "type": "integer", "minimum": 3, "maximum": 100 },
+          "max_velocity_bps": { "type": "number", "minimum": 50.0, "maximum": 5000.0 },
+          "default_arb_fee_bps": { "type": "number", "minimum": 0.0, "maximum": 500.0 }
+        }
+      },
+      "QualityPatch": {
+        "type": "object",
+        "properties": {
+          "dev_tolerance_pct": { "type": "number", "minimum": 0.5, "maximum": 15.0 },
+          "mad_multiplier": { "type": "number", "minimum": 1.5, "maximum": 10.0 },
+          "max_band_pct": { "type": "number", "minimum": 3.0, "maximum": 25.0 },
+          "max_stale_minutes": { "type": "integer", "minimum": 5, "maximum": 4320 },
+          "stale_warn_minutes": { "type": "integer", "minimum": 1, "maximum": 1440 },
+          "max_future_skew_minutes": { "type": "integer", "minimum": 1, "maximum": 120 },
+          "max_spread_pct": { "type": "number", "minimum": 0.5, "maximum": 25.0 },
+          "min_trusted": { "type": "integer", "minimum": 1, "maximum": 30 },
+          "blocklist": { "type": "array", "items": { "type": "string" }, "maxItems": 200 },
+          "allowlist": { "type": "array", "items": { "type": "string" }, "maxItems": 200 },
+          "max_frozen_polls": { "type": "integer", "minimum": 3, "maximum": 100 },
+          "max_velocity_bps": { "type": "number", "minimum": 50.0, "maximum": 5000.0 },
+          "default_arb_fee_bps": { "type": "number", "minimum": 0.0, "maximum": 500.0 }
         }
       },
       "UsdtSummaryResponse": {
@@ -172,20 +465,24 @@
         "required": ["meta", "pagination", "exchanges"],
         "properties": {
           "meta": { "$ref": "#/components/schemas/ResponseMeta" },
-          "pagination": {
-            "type": "object",
-            "required": ["total", "limit", "offset", "has_more"],
-            "properties": {
-              "total": { "type": "integer" },
-              "limit": { "type": "integer" },
-              "offset": { "type": "integer" },
-              "has_more": { "type": "boolean" }
-            }
-          },
+          "pagination": { "$ref": "#/components/schemas/Pagination" },
           "exchanges": {
             "type": "array",
             "items": { "$ref": "#/components/schemas/TrustedExchange" }
           }
+        }
+      },
+      "ExchangeDetailResponse": {
+        "type": "object",
+        "required": ["meta", "slug", "status", "trusted", "excluded", "bad_bid", "source_health"],
+        "properties": {
+          "meta": { "$ref": "#/components/schemas/ResponseMeta" },
+          "slug": { "type": "string" },
+          "status": { "type": "string", "enum": ["trusted", "excluded", "no_quote"] },
+          "trusted": { "anyOf": [{ "$ref": "#/components/schemas/TrustedExchange" }, { "type": "null" }] },
+          "excluded": { "anyOf": [{ "$ref": "#/components/schemas/ExcludedExchange" }, { "type": "null" }] },
+          "bad_bid": { "anyOf": [{ "$ref": "#/components/schemas/BadBidExchange" }, { "type": "null" }] },
+          "source_health": { "anyOf": [{ "$ref": "#/components/schemas/SourceHealth" }, { "type": "null" }] }
         }
       },
       "UsdtTopResponse": {
@@ -199,12 +496,165 @@
       },
       "UsdtExcludedResponse": {
         "type": "object",
-        "required": ["meta", "thresholds", "excluded", "bad_bids"],
+        "required": ["meta", "thresholds", "mad_pct", "band_pct", "excluded", "bad_bids"],
         "properties": {
           "meta": { "$ref": "#/components/schemas/ResponseMeta" },
-          "thresholds": { "type": "object" },
-          "excluded": { "type": "array", "items": { "type": "object" } },
-          "bad_bids": { "type": "array", "items": { "type": "object" } }
+          "thresholds": { "$ref": "#/components/schemas/QualityParams" },
+          "mad_pct": { "type": "number" },
+          "band_pct": { "type": "number" },
+          "excluded": { "type": "array", "items": { "$ref": "#/components/schemas/ExcludedExchange" } },
+          "bad_bids": { "type": "array", "items": { "$ref": "#/components/schemas/BadBidExchange" } }
+        }
+      },
+      "UsdtValidatorsResponse": {
+        "type": "object",
+        "required": [
+          "meta",
+          "volatile",
+          "quorum_drift",
+          "quorum_tier",
+          "trusted_count",
+          "excluded_count",
+          "bad_bid_count",
+          "thresholds",
+          "validators"
+        ],
+        "properties": {
+          "meta": { "$ref": "#/components/schemas/ResponseMeta" },
+          "volatile": { "type": "boolean" },
+          "quorum_drift": { "type": "boolean" },
+          "quorum_tier": { "$ref": "#/components/schemas/QuorumTier" },
+          "trusted_count": { "type": "integer" },
+          "excluded_count": { "type": "integer" },
+          "bad_bid_count": { "type": "integer" },
+          "thresholds": { "$ref": "#/components/schemas/QualityParams" },
+          "validators": { "type": "array", "items": { "$ref": "#/components/schemas/ValidatorStageStats" } }
+        }
+      },
+      "UsdtArbitrageResponse": {
+        "type": "object",
+        "required": ["meta", "fee_bps", "min_bps", "count", "opportunities"],
+        "properties": {
+          "meta": { "$ref": "#/components/schemas/ResponseMeta" },
+          "fee_bps": { "type": "number" },
+          "min_bps": { "type": "number" },
+          "count": { "type": "integer" },
+          "opportunities": { "type": "array", "items": { "$ref": "#/components/schemas/ArbitrageOpportunity" } }
+        }
+      },
+      "CryptoAsset": {
+        "type": "object",
+        "required": [
+          "symbol",
+          "name",
+          "name_fa",
+          "price_micro_usd",
+          "price_usd",
+          "price_toman",
+          "price_rial",
+          "change_24h_pct",
+          "high_24h_usd",
+          "low_24h_usd"
+        ],
+        "properties": {
+          "symbol": { "type": "string" },
+          "name": { "type": "string" },
+          "name_fa": { "type": "string" },
+          "price_micro_usd": { "type": "integer" },
+          "price_usd": { "type": "number" },
+          "price_toman": { "type": "integer" },
+          "price_rial": { "type": "integer" },
+          "change_24h_pct": { "type": "number" },
+          "high_24h_usd": { "type": "number" },
+          "low_24h_usd": { "type": "number" }
+        }
+      },
+      "TgjuAsset": {
+        "type": "object",
+        "required": [
+          "key",
+          "symbol",
+          "name_en",
+          "name_fa",
+          "category",
+          "price_toman",
+          "price_rial",
+          "price_usd",
+          "unit_multiplier",
+          "change_val",
+          "change_pct",
+          "updated_time"
+        ],
+        "properties": {
+          "key": { "type": "string" },
+          "symbol": { "type": "string" },
+          "name_en": { "type": "string" },
+          "name_fa": { "type": "string" },
+          "category": { "type": "string", "enum": ["gold", "coin", "fiat"] },
+          "price_toman": { "type": ["integer", "null"] },
+          "price_micro_toman": { "type": ["integer", "null"] },
+          "price_rial": { "type": ["integer", "null"] },
+          "price_usd": { "type": ["number", "null"] },
+          "unit_multiplier": { "type": "integer" },
+          "change_val": { "type": "integer" },
+          "change_pct": { "type": "number" },
+          "updated_time": { "type": "string" }
+        }
+      },
+      "UnifiedAsset": {
+        "type": "object",
+        "required": [
+          "symbol",
+          "key",
+          "category",
+          "name_en",
+          "name_fa",
+          "price_toman",
+          "price_rial",
+          "price_usd",
+          "display_price",
+          "display_unit",
+          "unit_multiplier",
+          "change_24h_pct",
+          "updated_time"
+        ],
+        "properties": {
+          "symbol": { "type": "string" },
+          "key": { "type": "string" },
+          "category": { "type": "string", "enum": ["stablecoin", "crypto", "gold", "coin", "fiat"] },
+          "name_en": { "type": "string" },
+          "name_fa": { "type": "string" },
+          "price_toman": { "type": ["integer", "null"] },
+          "price_micro_toman": { "type": ["integer", "null"] },
+          "price_rial": { "type": ["integer", "null"] },
+          "price_usd": { "type": ["number", "null"] },
+          "display_price": { "type": ["number", "null"] },
+          "display_unit": { "type": "string", "enum": ["toman", "rial", "usd"] },
+          "unit_multiplier": { "type": "integer" },
+          "change_24h_pct": { "type": ["number", "null"] },
+          "updated_time": { "type": "string" }
+        }
+      },
+      "AssetsResponse": {
+        "type": "object",
+        "required": ["meta", "unit", "pagination", "assets"],
+        "properties": {
+          "meta": { "$ref": "#/components/schemas/ResponseMeta" },
+          "unit": { "type": "string", "enum": ["toman", "rial", "usd"] },
+          "pagination": { "$ref": "#/components/schemas/Pagination" },
+          "assets": {
+            "type": "array",
+            "description": "Full UnifiedAsset objects by default, or projected subsets when ?fields= is supplied.",
+            "items": { "$ref": "#/components/schemas/UnifiedAsset" }
+          }
+        }
+      },
+      "SingleAssetResponse": {
+        "type": "object",
+        "required": ["meta", "asset"],
+        "properties": {
+          "meta": { "$ref": "#/components/schemas/ResponseMeta" },
+          "asset": { "$ref": "#/components/schemas/UnifiedAsset" }
         }
       },
       "MarketsOverviewResponse": {
@@ -212,54 +662,183 @@
         "required": ["meta", "usdt", "crypto", "gold", "fiat"],
         "properties": {
           "meta": { "$ref": "#/components/schemas/ResponseMeta" },
-          "usdt": { "type": ["object", "null"] },
-          "crypto": { "type": "array", "items": { "type": "object" } },
-          "gold": { "type": "array", "items": { "type": "object" } },
-          "fiat": { "type": "array", "items": { "type": "object" } }
+          "usdt": { "anyOf": [{ "$ref": "#/components/schemas/UsdtStats" }, { "type": "null" }] },
+          "crypto": { "type": "array", "items": { "$ref": "#/components/schemas/CryptoAsset" } },
+          "gold": { "type": "array", "items": { "$ref": "#/components/schemas/TgjuAsset" } },
+          "fiat": { "type": "array", "items": { "$ref": "#/components/schemas/TgjuAsset" } }
         }
       },
       "AssetListResponse": {
         "type": "object",
-        "required": ["meta", "count", "assets"],
+        "required": ["meta", "assets"],
         "properties": {
           "meta": { "$ref": "#/components/schemas/ResponseMeta" },
-          "count": { "type": "integer" },
-          "assets": { "type": "array", "items": { "type": "object" } }
+          "assets": {
+            "type": "array",
+            "items": {
+              "oneOf": [
+                { "$ref": "#/components/schemas/CryptoAsset" },
+                { "$ref": "#/components/schemas/TgjuAsset" }
+              ]
+            }
+          }
         }
       },
       "ConvertResponse": {
         "type": "object",
-        "required": ["meta", "amount", "from", "to", "metric", "result_exact", "result_rounded_toman"],
+        "required": [
+          "amount",
+          "from",
+          "to",
+          "result",
+          "result_rounded_toman",
+          "unit_rate",
+          "usdt_metric",
+          "usdt_reference_toman",
+          "snapshot_fetched_at_utc"
+        ],
         "properties": {
-          "meta": { "$ref": "#/components/schemas/ResponseMeta" },
           "amount": { "type": "number" },
           "from": { "type": "string" },
           "to": { "type": "string" },
-          "metric": { "type": "string" },
-          "result_exact": { "type": "number" },
-          "result_rounded_toman": { "type": ["integer", "null"] }
+          "result": { "type": "number" },
+          "result_rounded_toman": { "type": ["integer", "null"] },
+          "unit_rate": { "type": "number" },
+          "usdt_metric": { "type": "string", "enum": ["median", "best_buy", "best_sell", "avg"] },
+          "usdt_reference_toman": { "type": ["integer", "null"] },
+          "snapshot_fetched_at_utc": { "type": "string", "format": "date-time" }
+        }
+      },
+      "BatchConvertItem": {
+        "type": "object",
+        "required": ["amount", "from", "to"],
+        "properties": {
+          "id": { "type": "string" },
+          "amount": { "type": "number", "exclusiveMinimum": 0 },
+          "from": { "type": "string" },
+          "to": { "type": "string" },
+          "metric": { "type": "string", "enum": ["median", "best_buy", "best_sell", "avg"] }
+        }
+      },
+      "BatchConvertRequest": {
+        "type": "object",
+        "required": ["items"],
+        "properties": {
+          "items": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 50,
+            "items": { "$ref": "#/components/schemas/BatchConvertItem" }
+          },
+          "strict": { "type": "boolean", "default": false }
+        }
+      },
+      "BatchConvertItemOutcome": {
+        "type": "object",
+        "required": ["ok"],
+        "properties": {
+          "id": { "type": "string" },
+          "ok": { "type": "boolean" },
+          "conversion": { "$ref": "#/components/schemas/ConvertResponse" },
+          "error": { "type": "string" }
+        }
+      },
+      "BatchConvertResponse": {
+        "type": "object",
+        "required": ["snapshot_version", "fetched_at_utc", "quote_expires_at_utc", "count", "results"],
+        "properties": {
+          "snapshot_version": { "type": "integer" },
+          "fetched_at_utc": { "type": "string", "format": "date-time" },
+          "quote_expires_at_utc": { "type": "string", "format": "date-time" },
+          "count": { "type": "integer" },
+          "results": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/BatchConvertItemOutcome" }
+          }
+        }
+      },
+      "DailyRollup": {
+        "type": "object",
+        "required": [
+          "day_gregorian",
+          "day_jalali",
+          "open_toman",
+          "high_toman",
+          "low_toman",
+          "close_toman",
+          "avg_toman",
+          "sample_count"
+        ],
+        "properties": {
+          "day_gregorian": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
+          "day_jalali": { "type": "string" },
+          "open_toman": { "type": "integer" },
+          "high_toman": { "type": "integer" },
+          "low_toman": { "type": "integer" },
+          "close_toman": { "type": "integer" },
+          "avg_toman": { "type": "integer" },
+          "sample_count": { "type": "integer" }
         }
       },
       "DailyHistoryResponse": {
         "type": "object",
-        "required": ["count", "digest_hour_tehran", "days"],
+        "required": ["days_requested", "count", "digest_hour_tehran", "daily"],
         "properties": {
+          "days_requested": { "type": "integer", "minimum": 1, "maximum": 365 },
           "count": { "type": "integer" },
-          "digest_hour_tehran": { "type": "integer" },
-          "days": { "type": "array", "items": { "type": "object" } }
+          "digest_hour_tehran": { "type": "integer", "minimum": 0, "maximum": 23 },
+          "daily": { "type": "array", "items": { "$ref": "#/components/schemas/DailyRollup" } }
+        }
+      },
+      "PriceSample": {
+        "type": "object",
+        "required": [
+          "ts_unix",
+          "ts_utc",
+          "ts_jalali",
+          "median_toman",
+          "best_buy_toman",
+          "best_sell_toman",
+          "trusted_count",
+          "mad_pct"
+        ],
+        "properties": {
+          "ts_unix": { "type": "integer" },
+          "ts_utc": { "type": "string", "format": "date-time" },
+          "ts_jalali": { "type": "string" },
+          "median_toman": { "type": "integer" },
+          "best_buy_toman": { "type": "integer" },
+          "best_sell_toman": { "type": ["integer", "null"] },
+          "trusted_count": { "type": "integer" },
+          "mad_pct": { "type": "number" }
         }
       },
       "SamplesHistoryResponse": {
         "type": "object",
-        "required": ["count", "samples"],
+        "required": ["day", "count", "samples"],
         "properties": {
+          "day": { "type": ["string", "null"], "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
           "count": { "type": "integer" },
-          "samples": { "type": "array", "items": { "type": "object" } }
+          "samples": { "type": "array", "items": { "$ref": "#/components/schemas/PriceSample" } }
         }
       },
       "AlertRule": {
         "type": "object",
-        "required": ["id", "label", "asset", "metric", "direction", "target_toman", "one_shot", "cooldown_sec", "active"],
+        "required": [
+          "id",
+          "label",
+          "asset",
+          "metric",
+          "direction",
+          "target_toman",
+          "one_shot",
+          "cooldown_sec",
+          "active",
+          "webhook_url",
+          "created_at_unix",
+          "created_at_utc",
+          "last_fired_unix"
+        ],
         "properties": {
           "id": { "type": "integer" },
           "label": { "type": "string" },
@@ -269,8 +848,11 @@
           "target_toman": { "type": "integer" },
           "one_shot": { "type": "boolean" },
           "cooldown_sec": { "type": "integer" },
+          "active": { "type": "boolean" },
           "webhook_url": { "type": ["string", "null"] },
-          "active": { "type": "boolean" }
+          "created_at_unix": { "type": "integer" },
+          "created_at_utc": { "type": "string", "format": "date-time" },
+          "last_fired_unix": { "type": ["integer", "null"] }
         }
       },
       "AlertTestResponse": {
@@ -295,6 +877,15 @@
           "alerts": { "type": "array", "items": { "$ref": "#/components/schemas/AlertRule" } }
         }
       },
+      "SourceSchedule": {
+        "type": "object",
+        "required": ["enabled", "poll_interval_sec", "timeout_ms"],
+        "properties": {
+          "enabled": { "type": "boolean" },
+          "poll_interval_sec": { "type": "integer", "minimum": 15, "maximum": 3600 },
+          "timeout_ms": { "type": "integer", "minimum": 1500, "maximum": 30000 }
+        }
+      },
       "SourcePatch": {
         "type": "object",
         "properties": {
@@ -303,24 +894,119 @@
           "timeout_ms": { "type": "integer", "minimum": 1500, "maximum": 30000 }
         }
       },
+      "StorageRuntimeConfig": {
+        "type": "object",
+        "required": ["snapshot_interval_min", "retention_days"],
+        "properties": {
+          "snapshot_interval_min": { "type": "integer", "minimum": 1, "maximum": 1440 },
+          "retention_days": { "type": "integer", "minimum": 7, "maximum": 730 }
+        }
+      },
+      "StoragePatch": {
+        "type": "object",
+        "properties": {
+          "snapshot_interval_min": { "type": "integer", "minimum": 1, "maximum": 1440 },
+          "retention_days": { "type": "integer", "minimum": 7, "maximum": 730 }
+        }
+      },
+      "HttpRuntimeConfig": {
+        "type": "object",
+        "required": [
+          "cache_max_age_sec",
+          "stale_while_revalidate_sec",
+          "max_fresh_age_sec",
+          "rate_limit_rpm",
+          "rate_limit_burst",
+          "max_sse_clients",
+          "manual_poll_cooldown_sec",
+          "default_currency_unit",
+          "digest_hour"
+        ],
+        "properties": {
+          "cache_max_age_sec": { "type": "integer", "minimum": 0, "maximum": 600 },
+          "stale_while_revalidate_sec": { "type": "integer", "minimum": 0, "maximum": 3600 },
+          "max_fresh_age_sec": { "type": "integer", "minimum": 15, "maximum": 7200 },
+          "rate_limit_rpm": { "type": "integer", "minimum": 10, "maximum": 10000 },
+          "rate_limit_burst": { "type": "integer", "minimum": 5, "maximum": 500 },
+          "max_sse_clients": { "type": "integer", "minimum": 1, "maximum": 2000 },
+          "manual_poll_cooldown_sec": { "type": "integer", "minimum": 5, "maximum": 600 },
+          "default_currency_unit": { "type": "string", "enum": ["IRT", "IRR"] },
+          "digest_hour": { "type": "integer", "minimum": 0, "maximum": 23 }
+        }
+      },
+      "HttpPatch": {
+        "type": "object",
+        "properties": {
+          "cache_max_age_sec": { "type": "integer", "minimum": 0, "maximum": 600 },
+          "stale_while_revalidate_sec": { "type": "integer", "minimum": 0, "maximum": 3600 },
+          "max_fresh_age_sec": { "type": "integer", "minimum": 15, "maximum": 7200 },
+          "rate_limit_rpm": { "type": "integer", "minimum": 10, "maximum": 10000 },
+          "rate_limit_burst": { "type": "integer", "minimum": 5, "maximum": 500 },
+          "max_sse_clients": { "type": "integer", "minimum": 1, "maximum": 2000 },
+          "manual_poll_cooldown_sec": { "type": "integer", "minimum": 5, "maximum": 600 },
+          "default_currency_unit": { "type": "string", "enum": ["IRT", "IRR"] },
+          "digest_hour": { "type": "integer", "minimum": 0, "maximum": 23 }
+        }
+      },
+      "CustomCryptoAsset": {
+        "type": "object",
+        "required": ["symbol", "name_en"],
+        "properties": {
+          "symbol": { "type": "string", "pattern": "^[A-Z0-9]{2,12}$" },
+          "name_en": { "type": "string" },
+          "name_fa": { "type": "string" }
+        }
+      },
+      "CustomTgjuAsset": {
+        "type": "object",
+        "required": ["key", "symbol", "name_en"],
+        "properties": {
+          "key": { "type": "string", "pattern": "^[a-z0-9_-]{2,40}$" },
+          "symbol": { "type": "string", "pattern": "^[A-Z0-9][A-Z0-9_]{1,15}$" },
+          "name_en": { "type": "string" },
+          "name_fa": { "type": "string" },
+          "category": { "type": "string", "enum": ["gold", "coin", "fiat"], "default": "fiat" },
+          "unit_divisor": { "type": "integer", "enum": [0, 10, 100, 1000], "default": 10 }
+        }
+      },
+      "AssetsRuntimeConfig": {
+        "type": "object",
+        "required": ["disabled", "custom_crypto", "custom_tgju"],
+        "properties": {
+          "disabled": { "type": "array", "items": { "type": "string" }, "maxItems": 200 },
+          "custom_crypto": { "type": "array", "items": { "$ref": "#/components/schemas/CustomCryptoAsset" }, "maxItems": 50 },
+          "custom_tgju": { "type": "array", "items": { "$ref": "#/components/schemas/CustomTgjuAsset" }, "maxItems": 50 }
+        }
+      },
+      "AssetsPatch": {
+        "type": "object",
+        "properties": {
+          "disabled": { "type": "array", "items": { "type": "string" }, "maxItems": 200 },
+          "custom_crypto": { "type": "array", "items": { "$ref": "#/components/schemas/CustomCryptoAsset" }, "maxItems": 50 },
+          "custom_tgju": { "type": "array", "items": { "$ref": "#/components/schemas/CustomTgjuAsset" }, "maxItems": 50 }
+        }
+      },
       "RuntimeConfig": {
         "type": "object",
-        "required": ["version", "quality", "sources", "storage", "http"],
+        "required": ["schema_version", "version", "quality", "sources", "storage", "http", "assets"],
         "properties": {
+          "schema_version": { "type": "integer" },
           "version": { "type": "integer" },
-          "quality": { "type": "object" },
-          "sources": { "type": "object", "additionalProperties": { "$ref": "#/components/schemas/SourcePatch" } },
-          "storage": { "type": "object" },
-          "http": { "type": "object" }
+          "quality": { "$ref": "#/components/schemas/QualityParams" },
+          "sources": { "type": "object", "additionalProperties": { "$ref": "#/components/schemas/SourceSchedule" } },
+          "storage": { "$ref": "#/components/schemas/StorageRuntimeConfig" },
+          "http": { "$ref": "#/components/schemas/HttpRuntimeConfig" },
+          "assets": { "$ref": "#/components/schemas/AssetsRuntimeConfig" }
         }
       },
       "RuntimeConfigPatch": {
         "type": "object",
         "properties": {
-          "quality": { "type": "object" },
+          "quality": { "$ref": "#/components/schemas/QualityPatch" },
           "sources": { "type": "object", "additionalProperties": { "$ref": "#/components/schemas/SourcePatch" } },
-          "storage": { "type": "object" },
-          "http": { "type": "object" }
+          "storage": { "$ref": "#/components/schemas/StoragePatch" },
+          "http": { "$ref": "#/components/schemas/HttpPatch" },
+          "assets": { "$ref": "#/components/schemas/AssetsPatch" }
         }
       },
       "CreateAlertRequest": {
@@ -376,12 +1062,22 @@
       "get": {
         "tags": ["USDT"],
         "summary": "Clean aggregated USDT/IRT summary",
+        "parameters": [
+          {
+            "name": "allow_degraded",
+            "in": "query",
+            "required": false,
+            "description": "Opt-in to return a degraded snapshot (with Cache-Control: no-store) when quorum_ok is false instead of 503 QUORUM_NOT_MET.",
+            "schema": { "type": "boolean", "default": false }
+          }
+        ],
         "responses": {
           "200": {
             "description": "Aggregated USDT market summary with Weak ETag and freshness headers",
             "content": { "application/json": { "schema": { "$ref": "#/components/schemas/UsdtSummaryResponse" } } }
           },
           "304": { "description": "Not Modified (scoped Weak ETag matched If-None-Match)" },
+          "400": { "$ref": "#/components/responses/ProblemError" },
           "429": { "$ref": "#/components/responses/ProblemError" },
           "500": { "$ref": "#/components/responses/ProblemError" },
           "503": { "$ref": "#/components/responses/ProblemError" }
@@ -394,7 +1090,7 @@
         "summary": "Filterable, sortable, paginated list of trusted exchanges",
         "parameters": [
           { "name": "q", "in": "query", "schema": { "type": "string" } },
-          { "name": "source", "in": "query", "schema": { "type": "string" } },
+          { "name": "source", "in": "query", "schema": { "$ref": "#/components/schemas/SourceId" } },
           { "name": "sort", "in": "query", "schema": { "type": "string", "enum": ["ask", "bid", "stale", "dev"] } },
           { "name": "order", "in": "query", "schema": { "type": "string", "enum": ["asc", "desc"] } },
           { "name": "include_delayed", "in": "query", "schema": { "type": "boolean" } },
@@ -424,7 +1120,7 @@
         "responses": {
           "200": {
             "description": "Single exchange quote & health telemetry",
-            "content": { "application/json": { "schema": { "type": "object" } } }
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ExchangeDetailResponse" } } }
           },
           "304": { "description": "Not Modified" },
           "404": { "$ref": "#/components/responses/ProblemError" },
@@ -475,7 +1171,7 @@
         "responses": {
           "200": {
             "description": "10-stage validator statistics and active thresholds",
-            "content": { "application/json": { "schema": { "type": "object" } } }
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/UsdtValidatorsResponse" } } }
           },
           "304": { "description": "Not Modified" },
           "503": { "$ref": "#/components/responses/ProblemError" }
@@ -493,7 +1189,7 @@
         "responses": {
           "200": {
             "description": "Sorted net-of-fee cross-exchange arbitrage opportunities",
-            "content": { "application/json": { "schema": { "type": "object" } } }
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/UsdtArbitrageResponse" } } }
           },
           "304": { "description": "Not Modified" },
           "400": { "$ref": "#/components/responses/ProblemError" },
@@ -504,19 +1200,19 @@
     "/api/v1/assets": {
       "get": {
         "tags": ["Markets"],
-        "summary": "Unified searchable catalog across all 108+ assets with unit conversion and sparse fieldsets",
+        "summary": "Unified searchable catalog across all 109 built-in assets (plus custom watchlist) with unit conversion and sparse fieldsets",
         "parameters": [
-          { "name": "category", "in": "query", "schema": { "type": "string" } },
+          { "name": "category", "in": "query", "description": "Comma-separated category filter: stablecoin, crypto, gold, coin, fiat", "schema": { "type": "string" } },
           { "name": "q", "in": "query", "schema": { "type": "string" } },
           { "name": "unit", "in": "query", "schema": { "type": "string", "enum": ["toman", "rial", "usd"] } },
-          { "name": "fields", "in": "query", "schema": { "type": "string" } },
+          { "name": "fields", "in": "query", "description": "Comma-separated allowlisted UnifiedAsset field names", "schema": { "type": "string" } },
           { "name": "limit", "in": "query", "schema": { "type": "integer", "minimum": 1, "maximum": 200, "default": 100 } },
           { "name": "offset", "in": "query", "schema": { "type": "integer", "minimum": 0, "default": 0 } }
         ],
         "responses": {
           "200": {
             "description": "Filtered unified asset catalog",
-            "content": { "application/json": { "schema": { "type": "object" } } }
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AssetsResponse" } } }
           },
           "304": { "description": "Not Modified" },
           "400": { "$ref": "#/components/responses/ProblemError" }
@@ -541,7 +1237,7 @@
     "/api/v1/markets/crypto": {
       "get": {
         "tags": ["Markets"],
-        "summary": "9 major cryptocurrencies (Binance Vision USD + exact Toman conversion)",
+        "summary": "41 built-in cryptocurrencies (40 Binance Vision USD + TON live IRT + custom watchlist)",
         "responses": {
           "200": {
             "description": "Crypto assets list",
@@ -556,7 +1252,7 @@
     "/api/v1/markets/gold": {
       "get": {
         "tags": ["Markets"],
-        "summary": "8 Iranian gold and coin assets from TGJU (ETag/304 cached)",
+        "summary": "31 built-in Iranian gold, coin, silver, melted & bubble assets from TGJU (ETag/304 cached)",
         "responses": {
           "200": {
             "description": "Gold and coin assets list",
@@ -571,7 +1267,7 @@
     "/api/v1/markets/fiat": {
       "get": {
         "tags": ["Markets"],
-        "summary": "7 free-market fiat currencies from TGJU (ETag/304 cached)",
+        "summary": "36 built-in free-market fiat currencies from TGJU (ETag/304 cached)",
         "responses": {
           "200": {
             "description": "Fiat currency assets list",
@@ -595,7 +1291,7 @@
         "responses": {
           "200": {
             "description": "Single asset quote",
-            "content": { "application/json": { "schema": { "type": "object" } } }
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/SingleAssetResponse" } } }
           },
           "304": { "description": "Not Modified" },
           "400": { "$ref": "#/components/responses/ProblemError" },
@@ -606,7 +1302,7 @@
     "/api/v1/convert": {
       "get": {
         "tags": ["Tools"],
-        "summary": "Exact multi-asset conversion calculator",
+        "summary": "Exact multi-asset conversion calculator across all 109 built-in assets, IRT/IRR, and custom watchlist",
         "parameters": [
           { "name": "amount", "in": "query", "required": true, "schema": { "type": "number", "exclusiveMinimum": 0 } },
           { "name": "from", "in": "query", "required": true, "schema": { "type": "string" } },
@@ -631,29 +1327,39 @@
         "summary": "Atomic batch conversion (up to 50 items) evaluated against a single market snapshot",
         "requestBody": {
           "required": true,
-          "content": { "application/json": { "schema": { "type": "object" } } }
+          "content": { "application/json": { "schema": { "$ref": "#/components/schemas/BatchConvertRequest" } } }
         },
         "responses": {
           "200": {
             "description": "Atomic batch conversion outcomes with quote expiration",
-            "content": { "application/json": { "schema": { "type": "object" } } }
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/BatchConvertResponse" } } }
           },
           "400": { "$ref": "#/components/responses/ProblemError" },
-          "413": { "$ref": "#/components/responses/ProblemError" }
+          "413": { "$ref": "#/components/responses/ProblemError" },
+          "415": { "$ref": "#/components/responses/ProblemError" },
+          "422": { "$ref": "#/components/responses/ProblemError" },
+          "429": { "$ref": "#/components/responses/ProblemError" },
+          "503": { "$ref": "#/components/responses/ProblemError" }
         }
       }
     },
     "/api/v1/history/daily": {
       "get": {
         "tags": ["History"],
-        "summary": "Daily Tehran OHLC and average rollups with Jalali dates",
+        "summary": "Daily Tehran OHLC and average rollups with Jalali dates (JSON or RFC 4180 CSV)",
         "parameters": [
-          { "name": "days", "in": "query", "schema": { "type": "integer", "minimum": 1, "maximum": 365, "default": 7 } }
+          { "name": "days", "in": "query", "schema": { "type": "integer", "minimum": 1, "maximum": 365, "default": 7 } },
+          { "name": "from", "in": "query", "description": "Inclusive lower Gregorian date bound (YYYY-MM-DD)", "schema": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$" } },
+          { "name": "to", "in": "query", "description": "Inclusive upper Gregorian date bound (YYYY-MM-DD)", "schema": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$" } },
+          { "name": "format", "in": "query", "schema": { "type": "string", "enum": ["json", "csv"], "default": "json" } }
         ],
         "responses": {
           "200": {
-            "description": "Daily OHLC rollups",
-            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/DailyHistoryResponse" } } }
+            "description": "Daily OHLC rollups in JSON or CSV",
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/DailyHistoryResponse" } },
+              "text/csv": { "schema": { "type": "string" } }
+            }
           },
           "400": { "$ref": "#/components/responses/ProblemError" },
           "429": { "$ref": "#/components/responses/ProblemError" },
@@ -664,15 +1370,19 @@
     "/api/v1/history/samples": {
       "get": {
         "tags": ["History"],
-        "summary": "Intraday price samples optionally filtered by Tehran Gregorian day",
+        "summary": "Intraday price samples optionally filtered by Tehran Gregorian day (JSON or RFC 4180 CSV)",
         "parameters": [
           { "name": "day", "in": "query", "schema": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$" } },
-          { "name": "limit", "in": "query", "schema": { "type": "integer", "minimum": 1, "maximum": 500, "default": 100 } }
+          { "name": "limit", "in": "query", "schema": { "type": "integer", "minimum": 1, "maximum": 500, "default": 100 } },
+          { "name": "format", "in": "query", "schema": { "type": "string", "enum": ["json", "csv"], "default": "json" } }
         ],
         "responses": {
           "200": {
-            "description": "Intraday samples",
-            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/SamplesHistoryResponse" } } }
+            "description": "Intraday samples in JSON or CSV",
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/SamplesHistoryResponse" } },
+              "text/csv": { "schema": { "type": "string" } }
+            }
           },
           "400": { "$ref": "#/components/responses/ProblemError" },
           "429": { "$ref": "#/components/responses/ProblemError" },
@@ -683,12 +1393,18 @@
     "/api/v1/stream": {
       "get": {
         "tags": ["Streaming"],
-        "summary": "Real-time Server-Sent Events (SSE) market & alert stream",
+        "summary": "Real-time Server-Sent Events (SSE) market stream with Last-Event-ID replay, event filter, and delta threshold",
+        "parameters": [
+          { "name": "events", "in": "query", "description": "Comma-separated SSE event filter (e.g. snapshot,market_update)", "schema": { "type": "string" } },
+          { "name": "min_delta_bps", "in": "query", "description": "Minimum absolute log price move (bps) required to forward market_update events", "schema": { "type": "number", "minimum": 0, "maximum": 5000, "default": 0 } },
+          { "name": "Last-Event-ID", "in": "header", "description": "Last seen snapshot version ID for lossless replay from the bounded 64-event ring", "schema": { "type": "integer", "minimum": 0 } }
+        ],
         "responses": {
           "200": {
             "description": "text/event-stream with 15s keep-alive and graceful shutdown termination",
             "content": { "text/event-stream": { "schema": { "type": "string" } } }
           },
+          "400": { "$ref": "#/components/responses/ProblemError" },
           "429": { "$ref": "#/components/responses/ProblemError" },
           "503": { "$ref": "#/components/responses/ProblemError" }
         }
@@ -727,6 +1443,7 @@
           "401": { "$ref": "#/components/responses/ProblemError" },
           "403": { "$ref": "#/components/responses/ProblemError" },
           "413": { "$ref": "#/components/responses/ProblemError" },
+          "415": { "$ref": "#/components/responses/ProblemError" },
           "422": { "$ref": "#/components/responses/ProblemError" },
           "429": { "$ref": "#/components/responses/ProblemError" },
           "500": { "$ref": "#/components/responses/ProblemError" }
@@ -810,6 +1527,7 @@
           "401": { "$ref": "#/components/responses/ProblemError" },
           "403": { "$ref": "#/components/responses/ProblemError" },
           "413": { "$ref": "#/components/responses/ProblemError" },
+          "415": { "$ref": "#/components/responses/ProblemError" },
           "422": { "$ref": "#/components/responses/ProblemError" },
           "429": { "$ref": "#/components/responses/ProblemError" },
           "500": { "$ref": "#/components/responses/ProblemError" }
@@ -901,7 +1619,7 @@
                   "type": "object",
                   "required": ["sources"],
                   "properties": {
-                    "sources": { "type": "array", "items": { "type": "object" } }
+                    "sources": { "type": "array", "items": { "$ref": "#/components/schemas/SourceHealth" } }
                   }
                 }
               }
@@ -920,7 +1638,7 @@
         "security": [{ "AdminBearer": [] }],
         "summary": "Tune a single exchange/source poll interval, timeout, or enabled toggle at runtime",
         "parameters": [
-          { "name": "id", "in": "path", "required": true, "schema": { "type": "string", "enum": ["nobitex", "wallex", "bitpin", "ompfinex", "tabdeal", "exir", "bit24", "tetherland", "abantether", "okex", "sarmayex", "tgju_usdt", "tgju_market", "binance_vision"] } }
+          { "name": "id", "in": "path", "required": true, "schema": { "$ref": "#/components/schemas/SourceId" } }
         ],
         "requestBody": {
           "required": true,
@@ -935,9 +1653,9 @@
                   "type": "object",
                   "required": ["source", "version", "schedule"],
                   "properties": {
-                    "source": { "type": "string" },
+                    "source": { "$ref": "#/components/schemas/SourceId" },
                     "version": { "type": "integer" },
-                    "schedule": { "$ref": "#/components/schemas/SourcePatch" }
+                    "schedule": { "$ref": "#/components/schemas/SourceSchedule" }
                   }
                 }
               }
@@ -948,6 +1666,7 @@
           "403": { "$ref": "#/components/responses/ProblemError" },
           "404": { "$ref": "#/components/responses/ProblemError" },
           "413": { "$ref": "#/components/responses/ProblemError" },
+          "415": { "$ref": "#/components/responses/ProblemError" },
           "422": { "$ref": "#/components/responses/ProblemError" },
           "429": { "$ref": "#/components/responses/ProblemError" },
           "500": { "$ref": "#/components/responses/ProblemError" }
