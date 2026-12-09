@@ -148,6 +148,7 @@ pub struct ValidationViolation {
 
 /// Storage and retention knobs tunable at runtime.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct StorageRuntimeConfig {
     pub snapshot_interval_min: u64,
     pub retention_days: u64,
@@ -164,6 +165,7 @@ impl Default for StorageRuntimeConfig {
 
 /// HTTP caching, rate-limiting, SSE, and presentation knobs tunable at runtime.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct HttpRuntimeConfig {
     pub cache_max_age_sec: u64,
     pub stale_while_revalidate_sec: u64,
@@ -192,9 +194,19 @@ impl Default for HttpRuntimeConfig {
     }
 }
 
+/// Current persisted [`RuntimeConfig`] schema version (incremented on additive evolutions).
+pub const CURRENT_CONFIG_SCHEMA_VERSION: u32 = 2;
+
+const fn default_config_schema_version() -> u32 {
+    CURRENT_CONFIG_SCHEMA_VERSION
+}
+
 /// Complete hot-reloadable Runtime Configuration persisted in SQLite and broadcast via `watch`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct RuntimeConfig {
+    #[serde(default = "default_config_schema_version")]
+    pub schema_version: u32,
     pub version: u64,
     pub quality: QualityParams,
     pub sources: BTreeMap<String, SourceSchedule>,
@@ -206,21 +218,10 @@ impl Default for RuntimeConfig {
     fn default() -> Self {
         let mut sources = BTreeMap::new();
         for id in SourceId::ALL {
-            let poll_interval_sec = match id {
-                SourceId::Nobitex | SourceId::Wallex | SourceId::Bitpin | SourceId::Ompfinex => 30,
-                SourceId::BinanceVision => 60,
-                SourceId::TgjuUsdt | SourceId::TgjuMarket => 120,
-            };
-            sources.insert(
-                id.as_str().to_owned(),
-                SourceSchedule {
-                    enabled: true,
-                    poll_interval_sec,
-                    timeout_ms: 6_000,
-                },
-            );
+            sources.insert(id.as_str().to_owned(), SourceSchedule::default_for(id));
         }
         Self {
+            schema_version: CURRENT_CONFIG_SCHEMA_VERSION,
             version: 1,
             quality: QualityParams::default(),
             sources,
@@ -231,6 +232,41 @@ impl Default for RuntimeConfig {
 }
 
 impl RuntimeConfig {
+    /// Migrate a persisted SQLite [`RuntimeConfig`] forward safely:
+    /// - Strips removed/unknown legacy source keys (with warning) instead of discarding operator config.
+    /// - Backfills newly introduced built-in [`SourceId`] entries with safe defaults.
+    /// - Enforces per-source minimum poll floors (`min_poll_sec`).
+    #[must_use]
+    pub fn migrate_from_persisted(mut self) -> Self {
+        let unknown_keys: Vec<String> = self
+            .sources
+            .keys()
+            .filter(|k| SourceId::parse(k).is_none())
+            .cloned()
+            .collect();
+        for key in unknown_keys {
+            tracing::warn!(
+                source = %key,
+                "stripping unknown legacy source key from persisted runtime_config"
+            );
+            self.sources.remove(&key);
+        }
+
+        for id in SourceId::ALL {
+            let entry = self
+                .sources
+                .entry(id.as_str().to_owned())
+                .or_insert_with(|| SourceSchedule::default_for(id));
+            let min_floor = id.min_poll_sec();
+            if entry.poll_interval_sec < min_floor {
+                entry.poll_interval_sec = min_floor;
+            }
+        }
+
+        self.schema_version = CURRENT_CONFIG_SCHEMA_VERSION;
+        self
+    }
+
     /// Convert into [`PollerSettings`] consumed by the background poller tasks.
     pub fn to_poller_settings(&self) -> PollerSettings {
         let mut map = std::collections::HashMap::with_capacity(SourceId::ALL.len());
@@ -239,11 +275,7 @@ impl RuntimeConfig {
                 .sources
                 .get(id.as_str())
                 .cloned()
-                .unwrap_or(SourceSchedule {
-                    enabled: true,
-                    poll_interval_sec: 60,
-                    timeout_ms: 6_000,
-                });
+                .unwrap_or_else(|| SourceSchedule::default_for(id));
             map.insert(id, sched);
         }
         PollerSettings {
@@ -333,19 +365,19 @@ impl RuntimeConfig {
 
         // Sources bounds (strict allowlist of built-in SourceIds -> zero SSRF)
         for (key, sched) in &self.sources {
-            if SourceId::parse(key).is_none() {
+            let Some(source_id) = SourceId::parse(key) else {
                 errs.push(ValidationViolation {
                     field: format!("sources.{key}"),
                     reason: "unknown source id; arbitrary external sources are forbidden"
                         .to_owned(),
                 });
                 continue;
-            }
+            };
             check_u64(
                 &mut errs,
                 &format!("sources.{key}.poll_interval_sec"),
                 sched.poll_interval_sec,
-                15,
+                source_id.min_poll_sec(),
                 3600,
             );
             check_u64(
