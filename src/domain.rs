@@ -236,7 +236,7 @@ pub const SOURCE_SPECS: &[SourceSpec] = &[
         display_name: "TGJU USDT",
         tier: SourceTier::Tier2Aggregator,
         kind: ExchangeKind::Aggregator,
-        api_url: "https://www.tgju.org/profile/crypto-tether-irr",
+        api_url: "https://www.tgju.org/crypto/exchanges/local/asset/usdt",
         reference_url: "https://www.tgju.org/profile/crypto-tether-irr",
         default_poll_sec: 120,
         min_poll_sec: 30,
