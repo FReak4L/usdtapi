@@ -149,16 +149,9 @@ export USDTAPI_WEBHOOK_SECRET="$(openssl rand -hex 32)"
 cargo run --release --locked
 ```
 
-### Run with Docker
+### Production Deployment (Fly.io, Docker & `systemd`)
 
-```bash
-docker build -t usdtapi:0.3.0 .
-docker run --rm -p 127.0.0.1:8080:8080 \
-  -e USDTAPI_BIND_ADDR=0.0.0.0:8080 \
-  -e USDTAPI_ADMIN_API_KEY="$(openssl rand -hex 32)" \
-  -v usdtapi_data:/data \
-  usdtapi:0.3.0
-```
+Production multi-stage `Dockerfile`, `docker-compose.yml`, Fly.io `fly.toml` (`~$2.09/mo` Free Plan profile), hardened `systemd` unit, Caddy/Nginx SSE reverse proxy configs, SQLite online backups, and Prometheus alert rules are documented in **[`docs/DEPLOYMENT.md`](./docs/DEPLOYMENT.md)**.
 
 ### Verify Your Running Instance
 
@@ -227,6 +220,7 @@ Every response includes `X-API-Version: 1` and `X-Request-Id`. All **34 routes**
 | [`docs/API.md`](./docs/API.md) | Practical cURL cookbook covering public market, asset catalog, batch convert, CSV, SSE, alerts & admin endpoints |
 | [`docs/ALGORITHMS.md`](./docs/ALGORITHMS.md) | Mathematical derivations for all 10 validator stages, weighted MAD, $\ln(P_i/M)$, HMAC-SHA256, Hinnant/Borkowski calendars, and Big-O complexity tables |
 | [`docs/CONFIGURATION.md`](./docs/CONFIGURATION.md) | Complete startup ENV and hot-reload Runtime Config reference with compile-time `min..=max` safety bounds |
+| [`docs/DEPLOYMENT.md`](./docs/DEPLOYMENT.md) | Production deployment & SRE runbook: Fly.io (`fly.toml`), Docker/Compose, `systemd`, Caddy/Nginx SSE, SQLite backups, HMAC verification & Prometheus alerts |
 | [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md) | System topology, per-domain immutable snapshot architecture, circuit breaker state machine, and ADRs |
 | [`docs/ERRORS.md`](./docs/ERRORS.md) | Exhaustive **RFC 9457** error catalog (`14` typed `ErrorCode` variants, causes, JSON payloads & retry policies) |
 | [`SECURITY.md`](./SECURITY.md) | Threat model, fail-closed auth invariants, anti-SSRF rules, supply-chain policy, and vulnerability disclosure |
