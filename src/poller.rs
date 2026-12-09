@@ -1,6 +1,15 @@
 //! Per-source circuit breaker with full-jitter exponential backoff and
 //! decoupled background market poller publishing immutable `Arc<MarketSnapshot>`
 //! via `tokio::sync::watch` (zero cache stampede).
+//!
+//! Hardened in v0.2.0:
+//! - Distinct 64-bit PRNG seeds per source (no lockstep retries).
+//! - Per-source `in_flight` guard prevents concurrent `HalfOpen` / manual overlaps.
+//! - Evicts/skips stale cached quotes when a source is `Open` or past TTL, and tracks
+//!   `any_usdt_updated` so total outages never falsely report `X-Data-Freshness: fresh`.
+//! - `recompute_with_current_cache()` preserves LKG on quorum failure, updates crypto
+//!   Toman conversions, and emits SSE events.
+//! - RAII `Drop` guard on `manual_in_flight` prevents permanent lockups on cancel/timeout/panic.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -62,10 +71,6 @@ impl Default for PollerSettings {
 }
 
 /// Full-jitter exponential backoff circuit breaker (`Closed -> Open -> HalfOpen`).
-///
-/// Backoff formula on consecutive failure `k >= 1`:
-/// `cap = min(max_backoff_sec, base_backoff_sec * 2^(k - 1))`
-/// `delay = jitter_fraction * cap` (deterministic Xorshift64 PRNG, zero `rand` crate).
 #[derive(Debug, Clone)]
 pub struct CircuitBreaker {
     pub state: CircuitState,
@@ -79,6 +84,12 @@ pub struct CircuitBreaker {
 
 impl CircuitBreaker {
     pub fn new(seed: u64) -> Self {
+        // Never clamp distinct seeds to a shared constant; only guard against the Xorshift64 zero fixed-point.
+        let non_zero_seed = if seed == 0 {
+            0x9E37_79B9_7F4A_7C15
+        } else {
+            seed
+        };
         Self {
             state: CircuitState::Closed,
             consecutive_failures: 0,
@@ -86,7 +97,7 @@ impl CircuitBreaker {
             base_backoff_sec: 15,
             max_backoff_sec: 600,
             next_retry_unix: None,
-            prng_state: seed.max(0x9E37_79B9_7F4A_7C15),
+            prng_state: non_zero_seed,
         }
     }
 
@@ -151,6 +162,7 @@ impl CircuitBreaker {
 struct SourceState {
     id: SourceId,
     breaker: CircuitBreaker,
+    in_flight: bool,
     last_attempt_unix: i64,
     last_success_unix: Option<i64>,
     last_error: Option<String>,
@@ -163,11 +175,12 @@ struct SourceState {
 
 impl SourceState {
     fn new(id: SourceId, idx: u64) -> Self {
+        let seed =
+            0x517C_C1B7_2722_0A95u64 ^ (idx.wrapping_add(1)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
         Self {
             id,
-            breaker: CircuitBreaker::new(
-                0x517C_C1B7_2722_0A95 ^ (idx + 1).wrapping_mul(0x9E37_79B9),
-            ),
+            breaker: CircuitBreaker::new(seed),
+            in_flight: false,
             last_attempt_unix: 0,
             last_success_unix: None,
             last_error: None,
@@ -177,6 +190,20 @@ impl SourceState {
             etag_hits: 0,
             cached_usdt_quotes: Vec::new(),
         }
+    }
+
+    /// Whether cached USDT quotes from this source are still eligible for evaluation.
+    ///
+    /// Evicts sources whose circuit is `Open` or whose last success exceeded `max(3 * poll_interval, 300s)`.
+    fn cached_quotes_fresh(&self, sched: &SourceSchedule, now_unix: i64) -> bool {
+        if self.breaker.state == CircuitState::Open {
+            return false;
+        }
+        let Some(last_ok) = self.last_success_unix else {
+            return false;
+        };
+        let ttl = (sched.poll_interval_sec.saturating_mul(3)).max(300) as i64;
+        now_unix.saturating_sub(last_ok) <= ttl
     }
 
     fn health(&self, sched: &SourceSchedule) -> SourceHealth {
@@ -199,7 +226,7 @@ impl SourceState {
     }
 }
 
-/// Real-time market event pushed to SSE subscribers on every published snapshot.
+/// Real-time market event pushed to public SSE subscribers on published snapshots.
 #[derive(Debug, Clone, Serialize)]
 pub struct MarketStreamEvent {
     pub event: String,
@@ -218,6 +245,15 @@ pub enum ManualPollResult {
     Completed { version: u64, sources_polled: usize },
     InFlight,
     Cooldown { retry_after_sec: u64 },
+}
+
+/// RAII guard guaranteeing `manual_in_flight` resets even on cancellation, timeout, or panic.
+struct AtomicFlagGuard<'a>(&'a AtomicBool);
+
+impl Drop for AtomicFlagGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 /// Thread-safe poller coordinator owning all upstream fetch state and publishing
@@ -241,6 +277,83 @@ struct PollerInner {
     last_good_gold: Vec<TgjuAsset>,
     last_good_fiat: Vec<TgjuAsset>,
     last_good_crypto: Vec<CryptoAsset>,
+}
+
+impl PollerInner {
+    fn collect_fresh_usdt_quotes(
+        &self,
+        settings: &PollerSettings,
+        now_unix: i64,
+    ) -> Vec<RawExchangeQuote> {
+        let mut combined = Vec::new();
+        for id in SourceId::ALL.into_iter().filter(|id| id.is_usdt_source()) {
+            let Some(sched) = settings.sources.get(&id) else {
+                continue;
+            };
+            if !sched.enabled {
+                continue;
+            }
+            if let Some(st) = self.sources.get(&id)
+                && st.cached_quotes_fresh(sched, now_unix)
+            {
+                combined.extend(st.cached_usdt_quotes.iter().cloned());
+            }
+        }
+        combined
+    }
+
+    fn recompute_crypto_tomans(&mut self) {
+        if let Some(ref usdt) = self.last_good_usdt
+            && usdt.stats.median_toman > 0
+        {
+            let m = usdt.stats.median_toman;
+            for c in &mut self.last_good_crypto {
+                c.price_toman =
+                    ((i128::from(c.price_micro_usd) * i128::from(m) + 500_000) / 1_000_000) as i64;
+                c.price_rial = c.price_toman.saturating_mul(10);
+            }
+        }
+    }
+
+    fn build_snapshot(
+        &self,
+        settings: &PollerSettings,
+        now_unix: i64,
+    ) -> (Arc<MarketSnapshot>, MarketStreamEvent) {
+        let sources_health: Vec<SourceHealth> = SourceId::ALL
+            .into_iter()
+            .filter_map(|id| {
+                let st = self.sources.get(&id)?;
+                let sched = settings.sources.get(&id)?;
+                Some(st.health(sched))
+            })
+            .collect();
+
+        let snap = Arc::new(MarketSnapshot {
+            version: self.version,
+            fetched_at_unix: now_unix,
+            fetched_at_utc: format_rfc3339_utc(now_unix),
+            fetched_at_jalali: format_jalali_tehran(now_unix),
+            usdt: self.last_good_usdt.clone(),
+            crypto: self.last_good_crypto.clone(),
+            gold: self.last_good_gold.clone(),
+            fiat: self.last_good_fiat.clone(),
+            sources: sources_health,
+        });
+
+        let ev = MarketStreamEvent {
+            event: "market_update".to_owned(),
+            version: snap.version,
+            fetched_at_utc: snap.fetched_at_utc.clone(),
+            median_toman: snap.usdt.as_ref().map(|u| u.stats.median_toman),
+            best_buy_toman: snap.usdt.as_ref().map(|u| u.stats.best_buy_toman),
+            best_sell_toman: snap.usdt.as_ref().and_then(|u| u.stats.best_sell_toman),
+            trusted_count: snap.usdt.as_ref().map_or(0, |u| u.stats.trusted_count),
+            quorum_ok: snap.usdt.as_ref().is_some_and(|u| u.stats.quorum_ok),
+        };
+
+        (snap, ev)
+    }
 }
 
 impl MarketPoller {
@@ -279,7 +392,7 @@ impl MarketPoller {
         let settings = self.settings_rx.borrow().clone();
         let now = now_unix_secs();
 
-        // Collect due jobs under a brief lock so network I/O runs concurrently without holding Mutex.
+        // Collect due jobs under a brief lock, enforcing per-source `in_flight` exclusivity.
         let (due_jobs, usdt_median) = {
             let mut inner = self.inner.lock().await;
             let median = inner
@@ -298,6 +411,9 @@ impl MarketPoller {
                 let Some(st) = inner.sources.get_mut(&id) else {
                     continue;
                 };
+                if st.in_flight {
+                    continue;
+                }
                 let elapsed = now.saturating_sub(st.last_attempt_unix);
                 let is_due =
                     force || st.last_attempt_unix == 0 || elapsed >= sched.poll_interval_sec as i64;
@@ -307,6 +423,7 @@ impl MarketPoller {
                 if !force && !st.breaker.allow_attempt(now) {
                     continue;
                 }
+                st.in_flight = true;
                 st.last_attempt_unix = now;
                 jobs.push((id, Duration::from_millis(sched.timeout_ms), st.etag.clone()));
             }
@@ -319,7 +436,7 @@ impl MarketPoller {
             return (ver, 0);
         }
 
-        // Execute all due upstream fetches concurrently via JoinSet.
+        let polled_ids: Vec<SourceId> = due_jobs.iter().map(|(id, ..)| *id).collect();
         let mut set = tokio::task::JoinSet::new();
         for (id, timeout, etag) in due_jobs {
             let client = self.client.clone();
@@ -339,10 +456,19 @@ impl MarketPoller {
             }
         }
 
-        // Merge outcomes and publish immutable snapshot under lock.
-        let (snapshot, event) = {
+        // Merge outcomes and publish immutable snapshot only when real data changed.
+        let published = {
             let mut inner = self.inner.lock().await;
             let finish_now = now_unix_secs();
+
+            for id in polled_ids {
+                if let Some(st) = inner.sources.get_mut(&id) {
+                    st.in_flight = false;
+                }
+            }
+
+            let mut any_usdt_updated = false;
+            let mut any_market_updated = false;
 
             for (id, latency_ms, res) in results {
                 let Some(st) = inner.sources.get_mut(&id) else {
@@ -357,6 +483,7 @@ impl MarketPoller {
                         st.last_error = None;
                         st.last_quote_count = quotes.len();
                         st.cached_usdt_quotes = quotes;
+                        any_usdt_updated = true;
                         debug!(source = %id, count = st.last_quote_count, latency_ms, "usdt source updated");
                     }
                     Ok(SourcePayload::TgjuMarkets(ConditionalFetch::NotModified)) => {
@@ -377,8 +504,13 @@ impl MarketPoller {
                         if etag.is_some() {
                             st.etag = etag;
                         }
-                        inner.last_good_gold = gold;
-                        inner.last_good_fiat = fiat;
+                        if !gold.is_empty() {
+                            inner.last_good_gold = gold;
+                        }
+                        if !fiat.is_empty() {
+                            inner.last_good_fiat = fiat;
+                        }
+                        any_market_updated = true;
                         debug!(source = %id, latency_ms, "tgju markets updated");
                     }
                     Ok(SourcePayload::CryptoAssets(crypto)) => {
@@ -387,142 +519,98 @@ impl MarketPoller {
                         st.last_error = None;
                         st.last_quote_count = crypto.len();
                         inner.last_good_crypto = crypto;
+                        any_market_updated = true;
                         debug!(source = %id, latency_ms, "binance vision updated");
                     }
                     Err(err) => {
                         let backoff = st.breaker.record_failure(finish_now);
                         let msg = err.to_string();
+                        if st.breaker.state == CircuitState::Open {
+                            st.cached_usdt_quotes.clear();
+                        }
                         warn!(source = %id, error = %msg, backoff_sec = backoff, "source poll failed");
                         st.last_error = Some(msg);
                     }
                 }
             }
 
-            // Aggregate all enabled USDT sources through the hardened MAD/log-return engine.
-            let mut combined_quotes = Vec::new();
-            for id in SourceId::ALL.into_iter().filter(|id| id.is_usdt_source()) {
-                let enabled = settings.sources.get(&id).is_some_and(|s| s.enabled);
-                if enabled && let Some(st) = inner.sources.get(&id) {
-                    combined_quotes.extend(st.cached_usdt_quotes.iter().cloned());
-                }
-            }
-
-            let prev_median = inner.last_good_usdt.as_ref().map(|u| u.stats.median_toman);
-
-            let evaluated =
-                evaluate_usdt_quotes(combined_quotes, &settings.quality, finish_now, prev_median);
-
-            // CRITICAL RED-TEAM INVARIANT: Never overwrite a healthy last-known-good snapshot
-            // with a quorum-failed/empty poll!
-            if evaluated.stats.quorum_ok || inner.last_good_usdt.is_none() {
-                inner.last_good_usdt = Some(evaluated);
-            } else {
-                warn!(
-                    trusted = evaluated.stats.trusted_count,
-                    min_required = settings.quality.min_trusted,
-                    "quorum not met on latest poll; preserving last-known-good snapshot"
+            // Re-evaluate USDT ONLY when at least one USDT source actually succeeded (or cold start).
+            // Prevents total outages from re-stamping stale cached quotes as fresh.
+            if any_usdt_updated || inner.last_good_usdt.is_none() {
+                let combined_quotes = inner.collect_fresh_usdt_quotes(&settings, finish_now);
+                let prev_median = inner.last_good_usdt.as_ref().map(|u| u.stats.median_toman);
+                let evaluated = evaluate_usdt_quotes(
+                    combined_quotes,
+                    &settings.quality,
+                    finish_now,
+                    prev_median,
                 );
-            }
 
-            // Recompute crypto Toman conversions against latest USDT median so prices stay coherent.
-            if let Some(ref usdt) = inner.last_good_usdt
-                && usdt.stats.median_toman > 0
-            {
-                let m = usdt.stats.median_toman;
-                for c in &mut inner.last_good_crypto {
-                    c.price_toman = ((i128::from(c.price_micro_usd) * i128::from(m) + 500_000)
-                        / 1_000_000) as i64;
-                    c.price_rial = c.price_toman.saturating_mul(10);
+                if evaluated.stats.quorum_ok || inner.last_good_usdt.is_none() {
+                    inner.last_good_usdt = Some(evaluated);
+                } else {
+                    warn!(
+                        trusted = evaluated.stats.trusted_count,
+                        min_required = settings.quality.min_trusted,
+                        "quorum not met on latest poll; preserving last-known-good snapshot"
+                    );
                 }
             }
 
-            inner.version = inner.version.saturating_add(1);
-
-            let sources_health: Vec<SourceHealth> = SourceId::ALL
-                .into_iter()
-                .filter_map(|id| {
-                    let st = inner.sources.get(&id)?;
-                    let sched = settings.sources.get(&id)?;
-                    Some(st.health(sched))
-                })
-                .collect();
-
-            let snap = Arc::new(MarketSnapshot {
-                version: inner.version,
-                fetched_at_unix: finish_now,
-                fetched_at_utc: format_rfc3339_utc(finish_now),
-                fetched_at_jalali: format_jalali_tehran(finish_now),
-                usdt: inner.last_good_usdt.clone(),
-                crypto: inner.last_good_crypto.clone(),
-                gold: inner.last_good_gold.clone(),
-                fiat: inner.last_good_fiat.clone(),
-                sources: sources_health,
-            });
-
-            let ev = MarketStreamEvent {
-                event: "market_update".to_owned(),
-                version: snap.version,
-                fetched_at_utc: snap.fetched_at_utc.clone(),
-                median_toman: snap.usdt.as_ref().map(|u| u.stats.median_toman),
-                best_buy_toman: snap.usdt.as_ref().map(|u| u.stats.best_buy_toman),
-                best_sell_toman: snap.usdt.as_ref().and_then(|u| u.stats.best_sell_toman),
-                trusted_count: snap.usdt.as_ref().map_or(0, |u| u.stats.trusted_count),
-                quorum_ok: snap.usdt.as_ref().is_some_and(|u| u.stats.quorum_ok),
-            };
-
-            (snap, ev)
+            if any_usdt_updated || any_market_updated {
+                inner.recompute_crypto_tomans();
+                inner.version = inner.version.saturating_add(1);
+                Some(inner.build_snapshot(&settings, finish_now))
+            } else {
+                // Publish updated source health without bumping data version or faking SSE updates.
+                let (snap, _) = inner.build_snapshot(&settings, finish_now);
+                let _ = self.snapshot_tx.send(snap);
+                None
+            }
         };
 
-        let ver = snapshot.version;
-        let _ = self.snapshot_tx.send(snapshot);
-        let _ = self.event_tx.send(event);
-        (ver, polled_count)
+        if let Some((snapshot, event)) = published {
+            let ver = snapshot.version;
+            let _ = self.snapshot_tx.send(snapshot);
+            let _ = self.event_tx.send(event);
+            (ver, polled_count)
+        } else {
+            let ver = self.inner.lock().await.version;
+            (ver, polled_count)
+        }
     }
 
-    /// Re-run the quality filter immediately when Runtime Config changes (zero network wait).
+    /// Re-run the quality filter immediately when Runtime Config changes while
+    /// preserving the last-known-good snapshot on quorum loss.
     pub async fn recompute_with_current_cache(&self) {
         let settings = self.settings_rx.borrow().clone();
-        let snap = {
+        let (snap, event) = {
             let mut inner = self.inner.lock().await;
             let now = now_unix_secs();
-            let mut combined_quotes = Vec::new();
-            for id in SourceId::ALL.into_iter().filter(|id| id.is_usdt_source()) {
-                let enabled = settings.sources.get(&id).is_some_and(|s| s.enabled);
-                if enabled && let Some(st) = inner.sources.get(&id) {
-                    combined_quotes.extend(st.cached_usdt_quotes.iter().cloned());
-                }
-            }
+            let combined_quotes = inner.collect_fresh_usdt_quotes(&settings, now);
             if !combined_quotes.is_empty() {
                 let prev = inner.last_good_usdt.as_ref().map(|u| u.stats.median_toman);
                 let evaluated = evaluate_usdt_quotes(combined_quotes, &settings.quality, now, prev);
-                inner.last_good_usdt = Some(evaluated);
+                // Enforce the exact same LKG invariant as poll_due!
+                if evaluated.stats.quorum_ok || inner.last_good_usdt.is_none() {
+                    inner.last_good_usdt = Some(evaluated);
+                } else {
+                    warn!(
+                        trusted = evaluated.stats.trusted_count,
+                        min_required = settings.quality.min_trusted,
+                        "recompute after config patch failed quorum; preserving LKG snapshot"
+                    );
+                }
             }
+            inner.recompute_crypto_tomans();
             inner.version = inner.version.saturating_add(1);
-            let sources_health: Vec<SourceHealth> = SourceId::ALL
-                .into_iter()
-                .filter_map(|id| {
-                    let st = inner.sources.get(&id)?;
-                    let sched = settings.sources.get(&id)?;
-                    Some(st.health(sched))
-                })
-                .collect();
-
-            Arc::new(MarketSnapshot {
-                version: inner.version,
-                fetched_at_unix: now,
-                fetched_at_utc: format_rfc3339_utc(now),
-                fetched_at_jalali: format_jalali_tehran(now),
-                usdt: inner.last_good_usdt.clone(),
-                crypto: inner.last_good_crypto.clone(),
-                gold: inner.last_good_gold.clone(),
-                fiat: inner.last_good_fiat.clone(),
-                sources: sources_health,
-            })
+            inner.build_snapshot(&settings, now)
         };
         let _ = self.snapshot_tx.send(snap);
+        let _ = self.event_tx.send(event);
     }
 
-    /// Guarded singleflight manual poll with cooldown (prevents admin stampede).
+    /// Guarded singleflight manual poll with cooldown and RAII `Drop` release guard.
     pub async fn trigger_manual_poll(&self) -> ManualPollResult {
         let settings = self.settings_rx.borrow().clone();
         let now = now_unix_secs();
@@ -542,10 +630,10 @@ impl MarketPoller {
         {
             return ManualPollResult::InFlight;
         }
+        let _guard = AtomicFlagGuard(&self.manual_in_flight);
 
         self.last_manual_poll_unix.store(now, Ordering::Relaxed);
         let (version, sources_polled) = self.poll_due(true).await;
-        self.manual_in_flight.store(false, Ordering::Release);
         ManualPollResult::Completed {
             version,
             sources_polled,
@@ -567,7 +655,6 @@ impl MarketPoller {
     /// Background polling loop with immediate config-change wakeup and graceful shutdown.
     pub async fn run_loop(self: Arc<Self>, mut shutdown: watch::Receiver<bool>) {
         info!("starting decoupled background market poller");
-        // Perform immediate warm-up poll on startup
         self.poll_due(true).await;
 
         let mut settings_rx = self.settings_rx.clone();
@@ -584,8 +671,8 @@ impl MarketPoller {
                         self.poll_due(false).await;
                     }
                 }
-                _ = shutdown.changed() => {
-                    if *shutdown.borrow() {
+                res = shutdown.changed() => {
+                    if res.is_err() || *shutdown.borrow() {
                         info!("market poller shutting down cleanly");
                         break;
                     }
@@ -613,14 +700,24 @@ mod tests {
         assert!(delay >= 5);
         assert!(!cb.allow_attempt(t0 + 3));
 
-        // After backoff expires, transitions to HalfOpen
         let next = cb.next_retry_unix.unwrap_or(t0 + 100);
         assert!(cb.allow_attempt(next));
         assert_eq!(cb.state, CircuitState::HalfOpen);
 
-        // Success resets to Closed
         cb.record_success();
         assert_eq!(cb.state, CircuitState::Closed);
         assert_eq!(cb.consecutive_failures, 0);
+    }
+
+    #[test]
+    fn per_source_circuit_breakers_have_distinct_prng_seeds() {
+        let states: Vec<SourceState> = SourceId::ALL
+            .into_iter()
+            .enumerate()
+            .map(|(i, id)| SourceState::new(id, i as u64))
+            .collect();
+        let seeds: std::collections::HashSet<u64> =
+            states.iter().map(|s| s.breaker.prng_state).collect();
+        assert_eq!(seeds.len(), SourceId::ALL.len());
     }
 }
