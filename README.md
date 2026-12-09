@@ -67,34 +67,33 @@ Measured directly on the stripped `--release --locked` Linux `x86_64` binary wit
 
 ## Visual Showcase
 
-Every screenshot below was captured directly from a live `v0.3.0` release instance (`14/14` live upstreams, `109` live assets, secrets redacted).
+Every visual below uses live `v0.3.0` telemetry (`14/14` live upstreams, `109` live assets, secrets redacted).
 
-![Live 11 Tier-1 Direct Iranian Exchanges](./docs/assets/screenshots/04-exchanges-11-tier1.png)
+![Live USDT Market Summary](./docs/assets/screenshots/02-usdt-live-price.png)
 
 <details>
-<summary><strong>Explore All Live Screenshots (Scalar OpenAPI 3.1, 10-Stage Validators, Arbitrage, 109 Assets, SSE/HMAC &amp; Ops)</strong></summary>
+<summary><strong>Explore All Live Visuals (Scalar OpenAPI 3.1, 11 Exchanges, 10 Validators, Arbitrage, 109 Assets, SSE/HMAC &amp; Ops)</strong></summary>
 
 #### Interactive OpenAPI 3.1 Reference (`/docs` — Live Scalar UI)
-![Scalar OpenAPI 3.1 Overview](./docs/assets/screenshots/01-scalar-docs-overview.png)
-![Scalar Endpoint Explorer](./docs/assets/screenshots/02-scalar-docs-endpoint.png)
+![Scalar OpenAPI 3.1 Live Docs](./docs/assets/screenshots/01-scalar-docs-live.png)
 
-#### Live USDT Summary &amp; HTTP Caching / IETF RateLimit Headers (`/api/v1/usdt`)
-![Live USDT Summary and Headers](./docs/assets/screenshots/03-usdt-summary-headers.png)
+#### 11 Live Direct Iranian Exchanges (`/api/v1/usdt/exchanges`)
+![11 Direct Iranian Exchanges](./docs/assets/screenshots/03-exchanges-11-live.png)
 
 #### 10-Stage Composable Validator Pipeline (`/api/v1/usdt/validators`)
-![10-Stage Validator Pipeline](./docs/assets/screenshots/05-validators-10-stages.png)
+![10-Stage Validator Pipeline](./docs/assets/screenshots/04-validators-10-stages.png)
 
-#### Live Net-of-Fee Cross-Exchange Arbitrage Scanner (`/api/v1/usdt/arbitrage`)
-![Live Arbitrage Scanner](./docs/assets/screenshots/06-arbitrage-scanner.png)
+#### Live Net-of-Fee Cross-Exchange Arbitrage (`/api/v1/usdt/arbitrage`)
+![Live Net Arbitrage](./docs/assets/screenshots/05-arbitrage-live.png)
 
 #### 109-Asset Catalog &amp; Atomic Batch Converter (`/api/v1/assets` &amp; `POST /api/v1/convert/batch`)
-![109 Assets and Batch Converter](./docs/assets/screenshots/07-assets-109-and-batch-convert.png)
+![109 Assets and Batch Convert](./docs/assets/screenshots/06-assets-109-and-convert.png)
 
-#### Smart SSE Real-Time Stream &amp; Pure-Rust HMAC-SHA256 Alert Webhooks
-![Smart SSE and HMAC Webhooks](./docs/assets/screenshots/08-smart-sse-and-hmac-webhook.png)
+#### Smart SSE Stream &amp; Pure-Rust HMAC-SHA256 Signed Alerts
+![Smart SSE and HMAC Alerts](./docs/assets/screenshots/07-sse-and-hmac-alerts.png)
 
-#### Operations Telemetry: 14 Live Connectors, Circuit Breakers &amp; Prometheus `/metrics`
-![Ops Sources and Prometheus Metrics](./docs/assets/screenshots/09-ops-sources-and-metrics.png)
+#### Live Operations Health, Latency &amp; Footprint (`14/14` Sources · `7.9 MB` Binary)
+![Operations Health and Footprint](./docs/assets/screenshots/08-ops-health-and-footprint.png)
 
 </details>
 
@@ -102,7 +101,7 @@ Every screenshot below was captured directly from a live `v0.3.0` release instan
 
 ## Architecture
 
-![usdtapi v0.3.0 Flat System Architecture](./docs/assets/screenshots/10-architecture-flat-diagram.png)
+![usdtapi v0.3.0 Minimal Architecture](./docs/assets/screenshots/09-architecture-minimal.png)
 
 <details>
 <summary><strong>View Mermaid Text Diagram</strong></summary>
