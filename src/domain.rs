@@ -3,20 +3,187 @@
 
 use serde::{Deserialize, Serialize};
 use std::fmt;
+use std::sync::Arc;
+
+/// Exchange liquidity/execution classification used for weighted consensus and flash-volatility voting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExchangeKind {
+    /// Two-sided spot limit orderbook exchange (highest consensus weight).
+    Orderbook,
+    /// Retail/OTC broker quoting wider spreads (reduced weight; never outvotes orderbooks).
+    OtcBroker,
+    /// Multi-exchange secondary aggregator (Tier-2 HTML/API enrichment).
+    Aggregator,
+    /// Non-USDT market data feed (crypto, gold, coins, fiat).
+    MarketFeed,
+}
+
+impl ExchangeKind {
+    /// Consensus weight assigned to quotes from this exchange class.
+    pub const fn base_weight(self) -> u16 {
+        match self {
+            Self::Orderbook => 100,
+            Self::OtcBroker => 40,
+            Self::Aggregator => 25,
+            Self::MarketFeed => 0,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Orderbook => "orderbook",
+            Self::OtcBroker => "otc_broker",
+            Self::Aggregator => "aggregator",
+            Self::MarketFeed => "market_feed",
+        }
+    }
+}
+
+/// Declarative compile-time specification for every built-in upstream connector.
+///
+/// Single source of truth for URLs (SSRF-safe compile-time allowlist), tiers,
+/// consensus weights, poll defaults/floors, timeouts, and body byte limits.
+#[derive(Debug, Clone, Copy)]
+pub struct SourceSpec {
+    pub id: SourceId,
+    pub slug: &'static str,
+    pub display_name: &'static str,
+    pub tier: SourceTier,
+    pub kind: ExchangeKind,
+    pub api_url: &'static str,
+    pub reference_url: &'static str,
+    pub default_poll_sec: u64,
+    pub min_poll_sec: u64,
+    pub default_timeout_ms: u64,
+    pub max_bytes: usize,
+    pub supports_etag: bool,
+    pub has_upstream_timestamp: bool,
+}
+
+/// Canonical declarative registry of all built-in upstream sources.
+pub const SOURCE_SPECS: &[SourceSpec] = &[
+    SourceSpec {
+        id: SourceId::Nobitex,
+        slug: "nobitex",
+        display_name: "نوبیتکس",
+        tier: SourceTier::Tier1Direct,
+        kind: ExchangeKind::Orderbook,
+        api_url: "https://apiv2.nobitex.ir/market/stats?srcCurrency=usdt&dstCurrency=rls",
+        reference_url: "https://nobitex.ir/usdt/",
+        default_poll_sec: 30,
+        min_poll_sec: 15,
+        default_timeout_ms: 6_000,
+        max_bytes: 2 * 1024 * 1024,
+        supports_etag: false,
+        has_upstream_timestamp: false,
+    },
+    SourceSpec {
+        id: SourceId::Wallex,
+        slug: "wallex",
+        display_name: "والکس",
+        tier: SourceTier::Tier1Direct,
+        kind: ExchangeKind::Orderbook,
+        api_url: "https://api.wallex.ir/v1/markets",
+        reference_url: "https://wallex.ir/markets/usdt",
+        default_poll_sec: 30,
+        min_poll_sec: 15,
+        default_timeout_ms: 6_000,
+        max_bytes: 2 * 1024 * 1024,
+        supports_etag: false,
+        has_upstream_timestamp: false,
+    },
+    SourceSpec {
+        id: SourceId::Bitpin,
+        slug: "bitpin",
+        display_name: "بیت‌پین",
+        tier: SourceTier::Tier1Direct,
+        kind: ExchangeKind::Orderbook,
+        api_url: "https://api.bitpin.ir/api/v1/mkt/tickers/",
+        reference_url: "https://bitpin.ir/coin/USDT/",
+        default_poll_sec: 30,
+        min_poll_sec: 15,
+        default_timeout_ms: 6_000,
+        max_bytes: 2 * 1024 * 1024,
+        supports_etag: false,
+        has_upstream_timestamp: true,
+    },
+    SourceSpec {
+        id: SourceId::Ompfinex,
+        slug: "ompfinex",
+        display_name: "اوام‌پی فینکس",
+        tier: SourceTier::Tier1Direct,
+        kind: ExchangeKind::Orderbook,
+        api_url: "https://api.ompfinex.com/v2/market",
+        reference_url: "https://ompfinex.com/markets/usdt-irr",
+        default_poll_sec: 30,
+        min_poll_sec: 15,
+        default_timeout_ms: 6_000,
+        max_bytes: 2 * 1024 * 1024,
+        supports_etag: false,
+        has_upstream_timestamp: false,
+    },
+    SourceSpec {
+        id: SourceId::TgjuUsdt,
+        slug: "tgju_usdt",
+        display_name: "TGJU USDT",
+        tier: SourceTier::Tier2Aggregator,
+        kind: ExchangeKind::Aggregator,
+        api_url: "https://www.tgju.org/profile/crypto-tether-irr",
+        reference_url: "https://www.tgju.org/profile/crypto-tether-irr",
+        default_poll_sec: 120,
+        min_poll_sec: 30,
+        default_timeout_ms: 6_000,
+        max_bytes: 2 * 1024 * 1024,
+        supports_etag: false,
+        has_upstream_timestamp: true,
+    },
+    SourceSpec {
+        id: SourceId::TgjuMarket,
+        slug: "tgju_market",
+        display_name: "TGJU Markets",
+        tier: SourceTier::MarketFeed,
+        kind: ExchangeKind::MarketFeed,
+        api_url: "https://call.tgju.org/ajax.json",
+        reference_url: "https://www.tgju.org/",
+        default_poll_sec: 120,
+        min_poll_sec: 30,
+        default_timeout_ms: 6_000,
+        max_bytes: 2 * 1024 * 1024,
+        supports_etag: true,
+        has_upstream_timestamp: true,
+    },
+    SourceSpec {
+        id: SourceId::BinanceVision,
+        slug: "binance_vision",
+        display_name: "Binance Vision",
+        tier: SourceTier::MarketFeed,
+        kind: ExchangeKind::MarketFeed,
+        api_url: "https://data-api.binance.vision/api/v3/ticker/24hr",
+        reference_url: "https://data-api.binance.vision/",
+        default_poll_sec: 60,
+        min_poll_sec: 15,
+        default_timeout_ms: 6_000,
+        max_bytes: 2 * 1024 * 1024,
+        supports_etag: false,
+        has_upstream_timestamp: true,
+    },
+];
 
 /// Identifier for built-in, compile-time allowlisted upstream sources.
 ///
 /// Arbitrary runtime URLs are intentionally forbidden to eliminate SSRF.
+#[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SourceId {
-    Nobitex,
-    Wallex,
-    Bitpin,
-    Ompfinex,
-    TgjuUsdt,
-    TgjuMarket,
-    BinanceVision,
+    Nobitex = 0,
+    Wallex = 1,
+    Bitpin = 2,
+    Ompfinex = 3,
+    TgjuUsdt = 4,
+    TgjuMarket = 5,
+    BinanceVision = 6,
 }
 
 impl SourceId {
@@ -31,47 +198,54 @@ impl SourceId {
         Self::BinanceVision,
     ];
 
+    /// O(1) lookup of the compile-time [`SourceSpec`] descriptor.
+    pub const fn spec(self) -> &'static SourceSpec {
+        &SOURCE_SPECS[self as usize]
+    }
+
     /// Machine-readable string identifier.
     pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Nobitex => "nobitex",
-            Self::Wallex => "wallex",
-            Self::Bitpin => "bitpin",
-            Self::Ompfinex => "ompfinex",
-            Self::TgjuUsdt => "tgju_usdt",
-            Self::TgjuMarket => "tgju_market",
-            Self::BinanceVision => "binance_vision",
-        }
+        self.spec().slug
     }
 
     /// Parse a source ID from a URL path segment or config key.
     pub fn parse(s: &str) -> Option<Self> {
-        match s {
-            "nobitex" => Some(Self::Nobitex),
-            "wallex" => Some(Self::Wallex),
-            "bitpin" => Some(Self::Bitpin),
-            "ompfinex" => Some(Self::Ompfinex),
-            "tgju_usdt" => Some(Self::TgjuUsdt),
-            "tgju_market" => Some(Self::TgjuMarket),
-            "binance_vision" => Some(Self::BinanceVision),
-            _ => None,
-        }
+        SOURCE_SPECS
+            .iter()
+            .find(|spec| spec.slug == s)
+            .map(|spec| spec.id)
     }
 
     /// Architectural tier for quorum prioritization and deduplication.
     pub const fn tier(self) -> SourceTier {
-        match self {
-            Self::Nobitex | Self::Wallex | Self::Bitpin | Self::Ompfinex => SourceTier::Tier1Direct,
-            Self::TgjuUsdt => SourceTier::Tier2Aggregator,
-            Self::TgjuMarket | Self::BinanceVision => SourceTier::MarketFeed,
-        }
+        self.spec().tier
+    }
+
+    /// Exchange liquidity/execution classification.
+    pub const fn kind(self) -> ExchangeKind {
+        self.spec().kind
+    }
+
+    /// Default poll interval in seconds.
+    pub const fn default_poll_sec(self) -> u64 {
+        self.spec().default_poll_sec
+    }
+
+    /// Minimum allowed poll interval in seconds (rate-limit safety floor).
+    pub const fn min_poll_sec(self) -> u64 {
+        self.spec().min_poll_sec
+    }
+
+    /// Default HTTP timeout in milliseconds.
+    pub const fn default_timeout_ms(self) -> u64 {
+        self.spec().default_timeout_ms
     }
 
     /// Whether this source contributes USDT/IRT exchange quotes.
     pub const fn is_usdt_source(self) -> bool {
         matches!(
-            self,
-            Self::Nobitex | Self::Wallex | Self::Bitpin | Self::Ompfinex | Self::TgjuUsdt
+            self.spec().tier,
+            SourceTier::Tier1Direct | SourceTier::Tier2Aggregator
         )
     }
 }
@@ -356,21 +530,37 @@ pub enum CircuitState {
     HalfOpen,
 }
 
+/// Domain partition for `ETag` scoping so unrelated polls never bust client caches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SnapshotDomain {
+    All,
+    Usdt,
+    Crypto,
+    Tgju,
+}
+
 /// Immutable unified market snapshot published via `tokio::sync::watch`.
 ///
 /// Public HTTP handlers read `Arc<MarketSnapshot>` in O(1) without ever
-/// blocking on upstream network I/O or SQLite locks.
+/// blocking on upstream network I/O or SQLite locks, and sub-slices use `Arc<[T]>`
+/// so each poll tick avoids deep-cloning unchanged market domains.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MarketSnapshot {
     pub version: u64,
+    #[serde(default)]
+    pub usdt_version: u64,
+    #[serde(default)]
+    pub crypto_version: u64,
+    #[serde(default)]
+    pub tgju_version: u64,
     pub fetched_at_unix: i64,
     pub fetched_at_utc: String,
     pub fetched_at_jalali: String,
-    pub usdt: Option<UsdtSnapshot>,
-    pub crypto: Vec<CryptoAsset>,
-    pub gold: Vec<TgjuAsset>,
-    pub fiat: Vec<TgjuAsset>,
-    pub sources: Vec<SourceHealth>,
+    pub usdt: Option<Arc<UsdtSnapshot>>,
+    pub crypto: Arc<[CryptoAsset]>,
+    pub gold: Arc<[TgjuAsset]>,
+    pub fiat: Arc<[TgjuAsset]>,
+    pub sources: Arc<[SourceHealth]>,
 }
 
 impl MarketSnapshot {
@@ -378,14 +568,17 @@ impl MarketSnapshot {
     pub fn empty(now_unix: i64) -> Self {
         Self {
             version: 0,
+            usdt_version: 0,
+            crypto_version: 0,
+            tgju_version: 0,
             fetched_at_unix: now_unix,
             fetched_at_utc: crate::jalali::format_rfc3339_utc(now_unix),
             fetched_at_jalali: crate::jalali::format_jalali_tehran(now_unix),
             usdt: None,
-            crypto: Vec::new(),
-            gold: Vec::new(),
-            fiat: Vec::new(),
-            sources: Vec::new(),
+            crypto: Arc::from([]),
+            gold: Arc::from([]),
+            fiat: Arc::from([]),
+            sources: Arc::from([]),
         }
     }
 
@@ -405,8 +598,13 @@ impl MarketSnapshot {
         }
     }
 
-    /// Deterministic strong `ETag` derived from snapshot version and USDT median/count.
+    /// Deterministic base `ETag` derived from snapshot version and USDT median/count.
     pub fn etag(&self) -> String {
+        self.domain_etag(SnapshotDomain::All)
+    }
+
+    /// Domain-scoped base `ETag` so USDT ticks do not invalidate Gold/Fiat 304 caches.
+    pub fn domain_etag(&self, domain: SnapshotDomain) -> String {
         let (median, count, ts) = self
             .usdt
             .as_ref()
@@ -417,7 +615,34 @@ impl MarketSnapshot {
                     u.fetched_at_unix,
                 )
             });
-        format!("\"v{}-{}-{}-{}\"", self.version, ts, median, count)
+        match domain {
+            SnapshotDomain::All => format!(
+                "\"v{}-u{}-c{}-t{}-{}-{}-{}\"",
+                self.version,
+                self.usdt_version,
+                self.crypto_version,
+                self.tgju_version,
+                ts,
+                median,
+                count
+            ),
+            SnapshotDomain::Usdt => {
+                format!("\"u{}-{}-{}-{}\"", self.usdt_version, ts, median, count)
+            }
+            SnapshotDomain::Crypto => format!(
+                "\"c{}-u{}-{}-{}\"",
+                self.crypto_version,
+                self.usdt_version,
+                self.crypto.len(),
+                median
+            ),
+            SnapshotDomain::Tgju => format!(
+                "\"t{}-{}-{}\"",
+                self.tgju_version,
+                self.gold.len(),
+                self.fiat.len()
+            ),
+        }
     }
 }
 

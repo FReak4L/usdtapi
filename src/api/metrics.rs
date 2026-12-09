@@ -298,7 +298,7 @@ impl MetricsRegistry {
                 "# HELP usdtapi_source_consecutive_failures Per-source failure count."
             );
             let _ = writeln!(out, "# TYPE usdtapi_source_consecutive_failures gauge");
-            for src in &snapshot.sources {
+            for src in snapshot.sources.iter() {
                 let _ = writeln!(
                     out,
                     "usdtapi_source_consecutive_failures{{source=\"{}\"}} {}",
@@ -312,7 +312,7 @@ impl MetricsRegistry {
                 "# HELP usdtapi_source_etag_hits_total Per-source conditional HTTP 304 ETag hits."
             );
             let _ = writeln!(out, "# TYPE usdtapi_source_etag_hits_total counter");
-            for src in &snapshot.sources {
+            for src in snapshot.sources.iter() {
                 let _ = writeln!(
                     out,
                     "usdtapi_source_etag_hits_total{{source=\"{}\"}} {}",
