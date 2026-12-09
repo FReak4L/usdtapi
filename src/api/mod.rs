@@ -3,6 +3,7 @@
 
 pub mod auth;
 pub mod error;
+pub mod flex;
 pub mod handlers;
 pub mod metrics;
 pub mod ratelimit;

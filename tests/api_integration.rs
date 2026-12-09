@@ -686,3 +686,175 @@ async fn domain_scoped_etag_survives_unrelated_domain_updates() {
         .unwrap();
     assert_eq!(g3.status(), StatusCode::OK);
 }
+
+#[tokio::test]
+async fn flexible_v1_endpoints_assets_batch_validators_arbitrage_csv_and_api_version() {
+    let (app, store) = build_test_app(None);
+
+    // 1. Unified /api/v1/assets with ?category, ?unit=rial, ?fields= projection + X-API-Version: 1
+    let a_res = app
+        .clone()
+        .oneshot(
+            Request::get("/api/v1/assets?category=crypto,gold&unit=rial&fields=symbol,category,display_price,display_unit")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(a_res.status(), StatusCode::OK);
+    assert_eq!(
+        a_res
+            .headers()
+            .get("x-api-version")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "1"
+    );
+    let a_json = read_json(a_res).await;
+    assert_eq!(a_json["unit"], "rial");
+    assert_eq!(a_json["pagination"]["total"], 2);
+    let first_obj = a_json["assets"][0].as_object().unwrap();
+    assert!(first_obj.contains_key("symbol"));
+    assert!(first_obj.contains_key("display_price"));
+    assert!(
+        !first_obj.contains_key("name_fa"),
+        "sparse fieldset must omit unselected fields"
+    );
+
+    // 2. Single-asset lookup /api/v1/markets/gold/GERAM18
+    let single = app
+        .clone()
+        .oneshot(
+            Request::get("/api/v1/markets/gold/GERAM18?unit=toman")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(single.status(), StatusCode::OK);
+    let s_json = read_json(single).await;
+    assert_eq!(s_json["asset"]["symbol"], "GERAM18");
+    assert_eq!(s_json["asset"]["price_toman"], 26_144_800);
+
+    // 3. Per-exchange detail /api/v1/usdt/exchanges/nobitex & validators & arbitrage
+    let ex_det = app
+        .clone()
+        .oneshot(
+            Request::get("/api/v1/usdt/exchanges/nobitex")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ex_det.status(), StatusCode::OK);
+    let ex_json = read_json(ex_det).await;
+    assert_eq!(ex_json["status"], "trusted");
+    assert_eq!(ex_json["trusted"]["slug"], "nobitex");
+
+    let val_res = app
+        .clone()
+        .oneshot(
+            Request::get("/api/v1/usdt/validators")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(val_res.status(), StatusCode::OK);
+    let val_json = read_json(val_res).await;
+    assert_eq!(val_json["validators"].as_array().unwrap().len(), 10);
+
+    // Wallex bid (298,922) > Nobitex ask (297,654) -> net-positive arbitrage at fee_bps=10!
+    let arb_res = app
+        .clone()
+        .oneshot(
+            Request::get("/api/v1/usdt/arbitrage?fee_bps=10&min_bps=5")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(arb_res.status(), StatusCode::OK);
+    let arb_json = read_json(arb_res).await;
+    assert!(arb_json["count"].as_u64().unwrap() >= 1);
+
+    // 4. Atomic POST /api/v1/convert/batch
+    let batch_body = r#"{"items":[{"id":"line1","amount":10,"from":"USDT","to":"IRT","metric":"best_buy"},{"id":"line2","amount":1,"from":"GERAM18","to":"IRT"}]}"#;
+    let batch = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/convert/batch")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(batch_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(batch.status(), StatusCode::OK);
+    let b_json = read_json(batch).await;
+    assert_eq!(b_json["count"], 2);
+    assert_eq!(b_json["results"][0]["ok"], true);
+    assert_eq!(
+        b_json["results"][0]["conversion"]["result_rounded_toman"],
+        2_976_540
+    );
+    assert_eq!(
+        b_json["results"][1]["conversion"]["result_rounded_toman"],
+        26_144_800
+    );
+
+    // 5. History CSV export (?format=csv)
+    let now = now_unix_secs();
+    let sample_stats = usdtapi::quality::evaluate_usdt_quotes(
+        vec![usdtapi::domain::RawExchangeQuote {
+            slug: "nobitex".to_owned(),
+            name: "نوبیتکس".to_owned(),
+            source: SourceId::Nobitex,
+            tier: SourceTier::Tier1Direct,
+            ask_toman: 298_000,
+            bid_toman: 297_800,
+            high_toman: None,
+            low_toman: None,
+            change_24h_pct: None,
+            quoted_at_unix: Some(now),
+            url: String::new(),
+        }],
+        &QualityParams {
+            min_trusted: 1,
+            ..QualityParams::default()
+        },
+        now,
+        None,
+    )
+    .stats;
+    store.record_sample(now, sample_stats).await.unwrap();
+
+    let csv_res = app
+        .oneshot(
+            Request::get("/api/v1/history/daily?days=7&format=csv")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(csv_res.status(), StatusCode::OK);
+    assert_eq!(
+        csv_res
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "text/csv; charset=utf-8"
+    );
+    let csv_txt = String::from_utf8(
+        axum::body::to_bytes(csv_res.into_body(), 1024 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(csv_txt.starts_with("day_gregorian,day_jalali,open_toman"));
+    assert!(csv_txt.contains("298000"));
+}

@@ -1,7 +1,10 @@
 //! Bounded, zero-spawn Server-Sent Events (SSE) stream using a single pinned future
-//! over `broadcast::Receiver::recv()` + `shutdown_rx` (eliminating timer-chain task-spawn
-//! amplification `CR-C1` and graceful shutdown deadlocks `CR-H2`).
+//! over `broadcast::Receiver::recv()` + `shutdown_rx`, upgraded with:
+//! - Bounded `Last-Event-ID` replay queue (`<= 64` missed events)
+//! - Event type filtering (`?events=snapshot,market_update`)
+//! - Logarithmic price delta threshold (`?min_delta_bps=...`) suppressing noisy flat ticks
 
+use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::fmt;
 use std::future::Future;
@@ -17,6 +20,37 @@ use tokio::sync::{broadcast, watch};
 
 use crate::api::metrics::MetricsRegistry;
 use crate::poller::MarketStreamEvent;
+
+/// Client-configurable SSE stream filter (`?events=...&min_delta_bps=...`).
+#[derive(Debug, Clone, Default)]
+pub struct SseFilter {
+    /// Optional allowlist of event names (`snapshot`, `market_update`, ...).
+    pub allowed_events: Option<Vec<String>>,
+    /// Minimum absolute log price change (bps) from the last emitted median before forwarding.
+    pub min_delta_bps: f64,
+}
+
+impl SseFilter {
+    fn allows(&self, ev: &MarketStreamEvent, last_emitted_median: Option<i64>) -> bool {
+        if let Some(ref allowed) = self.allowed_events
+            && !allowed.iter().any(|name| name == &ev.event)
+        {
+            return false;
+        }
+        if self.min_delta_bps > 0.0
+            && ev.event != "snapshot"
+            && let (Some(prev), Some(curr)) = (last_emitted_median, ev.median_toman)
+            && prev > 0
+            && curr > 0
+        {
+            let bps = (((curr as f64) / (prev as f64)).ln() * 10_000.0).abs();
+            if bps < self.min_delta_bps {
+                return false;
+            }
+        }
+        true
+    }
+}
 
 type NextEventFuture = Pin<
     Box<
@@ -53,18 +87,21 @@ fn make_next_future(
     })
 }
 
-/// Zero-spawn SSE stream with RAII active-client decrement and graceful shutdown termination.
+/// Zero-spawn SSE stream with RAII active-client decrement, replay queue, and delta filtering.
 pub struct MarketSseStream {
-    pending_initial: Option<MarketStreamEvent>,
+    pending_queue: VecDeque<MarketStreamEvent>,
     inflight: Option<NextEventFuture>,
+    filter: SseFilter,
+    last_emitted_median: Option<i64>,
     metrics: Arc<MetricsRegistry>,
 }
 
 impl fmt::Debug for MarketSseStream {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("MarketSseStream")
-            .field("has_initial", &self.pending_initial.is_some())
+            .field("pending_len", &self.pending_queue.len())
             .field("active", &self.inflight.is_some())
+            .field("min_delta_bps", &self.filter.min_delta_bps)
             .finish_non_exhaustive()
     }
 }
@@ -83,45 +120,59 @@ impl Stream for MarketSseStream {
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
 
-        if let Some(init) = this.pending_initial.take() {
-            let payload = serde_json::to_string(&init).unwrap_or_else(|_| "{}".to_owned());
+        while let Some(queued) = this.pending_queue.pop_front() {
+            if !this.filter.allows(&queued, this.last_emitted_median) {
+                continue;
+            }
+            if let Some(m) = queued.median_toman {
+                this.last_emitted_median = Some(m);
+            }
+            let payload = serde_json::to_string(&queued).unwrap_or_else(|_| "{}".to_owned());
             return Poll::Ready(Some(Ok(Event::default()
-                .id(init.version.to_string())
-                .event("snapshot")
+                .id(queued.version.to_string())
+                .event(queued.event)
                 .data(payload))));
         }
 
-        let Some(fut) = this.inflight.as_mut() else {
-            return Poll::Ready(None);
-        };
+        loop {
+            let Some(fut) = this.inflight.as_mut() else {
+                return Poll::Ready(None);
+            };
 
-        match fut.as_mut().poll(cx) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready((
-                None | Some(Err(broadcast::error::RecvError::Closed)),
-                _rx,
-                _shutdown,
-            )) => {
-                this.inflight = None;
-                Poll::Ready(None)
-            }
-            Poll::Ready((Some(Ok(ev)), rx, shutdown)) => {
-                this.inflight = Some(make_next_future(rx, shutdown));
-                let payload = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".to_owned());
-                Poll::Ready(Some(Ok(Event::default()
-                    .id(ev.version.to_string())
-                    .event(ev.event)
-                    .data(payload))))
-            }
-            Poll::Ready((
-                Some(Err(broadcast::error::RecvError::Lagged(skipped))),
-                rx,
-                shutdown,
-            )) => {
-                this.inflight = Some(make_next_future(rx, shutdown));
-                Poll::Ready(Some(Ok(Event::default()
-                    .event("lagged")
-                    .data(format!(r#"{{"skipped":{skipped}}}"#)))))
+            match fut.as_mut().poll(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready((
+                    None | Some(Err(broadcast::error::RecvError::Closed)),
+                    _rx,
+                    _shutdown,
+                )) => {
+                    this.inflight = None;
+                    return Poll::Ready(None);
+                }
+                Poll::Ready((Some(Ok(ev)), rx, shutdown)) => {
+                    this.inflight = Some(make_next_future(rx, shutdown));
+                    if !this.filter.allows(&ev, this.last_emitted_median) {
+                        continue;
+                    }
+                    if let Some(m) = ev.median_toman {
+                        this.last_emitted_median = Some(m);
+                    }
+                    let payload = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".to_owned());
+                    return Poll::Ready(Some(Ok(Event::default()
+                        .id(ev.version.to_string())
+                        .event(ev.event)
+                        .data(payload))));
+                }
+                Poll::Ready((
+                    Some(Err(broadcast::error::RecvError::Lagged(skipped))),
+                    rx,
+                    shutdown,
+                )) => {
+                    this.inflight = Some(make_next_future(rx, shutdown));
+                    return Poll::Ready(Some(Ok(Event::default()
+                        .event("lagged")
+                        .data(format!(r#"{{"skipped":{skipped}}}"#)))));
+                }
             }
         }
     }
@@ -133,7 +184,8 @@ pub fn subscribe_sse(
     shutdown_rx: watch::Receiver<bool>,
     metrics: Arc<MetricsRegistry>,
     max_clients: usize,
-    initial: Option<MarketStreamEvent>,
+    initial_events: Vec<MarketStreamEvent>,
+    filter: SseFilter,
 ) -> Option<Sse<KeepAliveStream<MarketSseStream>>> {
     if *shutdown_rx.borrow() {
         return None;
@@ -147,8 +199,10 @@ pub fn subscribe_sse(
 
     let rx = event_tx.subscribe();
     let stream = MarketSseStream {
-        pending_initial: initial,
+        pending_queue: VecDeque::from(initial_events),
         inflight: Some(make_next_future(rx, shutdown_rx)),
+        filter,
+        last_emitted_median: None,
         metrics,
     };
 

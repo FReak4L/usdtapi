@@ -12,7 +12,8 @@ use crate::alerts::{CreateAlertRequest, validate_webhook_url};
 use crate::api::AppState;
 use crate::api::auth::{AdminActor, require_optional_bearer};
 use crate::api::error::{ApiError, ApiJson, ApiPath, ApiQuery, ErrorCode};
-use crate::api::stream::subscribe_sse;
+use crate::api::flex::{csv_escape, csv_response};
+use crate::api::stream::{SseFilter, subscribe_sse};
 use crate::config::{RuntimeConfig, RuntimeConfigPatch, SourcePatch, ValidationViolation};
 use crate::convert::{ConversionMetric, ConvertError, convert_assets};
 use crate::domain::{
@@ -58,7 +59,7 @@ fn effective_usdt_timestamp(snap: &MarketSnapshot) -> i64 {
         .map_or(snap.fetched_at_unix, |u| u.fetched_at_unix)
 }
 
-fn build_meta(snap: &MarketSnapshot, cfg: &RuntimeConfig) -> ResponseMeta {
+pub(crate) fn build_meta(snap: &MarketSnapshot, cfg: &RuntimeConfig) -> ResponseMeta {
     let now = now_unix_secs();
     let ts = effective_usdt_timestamp(snap);
     let age_sec = now.saturating_sub(ts).max(0);
@@ -80,7 +81,7 @@ fn build_meta(snap: &MarketSnapshot, cfg: &RuntimeConfig) -> ResponseMeta {
     }
 }
 
-fn request_trace_id(headers: &HeaderMap) -> String {
+pub(crate) fn request_trace_id(headers: &HeaderMap) -> String {
     headers
         .get("x-request-id")
         .and_then(|v| v.to_str().ok())
@@ -168,7 +169,7 @@ fn etag_matches(req_headers: &HeaderMap, etag: &str) -> bool {
     })
 }
 
-fn json_with_scoped_etag<T: Serialize>(
+pub(crate) fn json_with_scoped_etag<T: Serialize>(
     scope: &str,
     domain: SnapshotDomain,
     req_headers: &HeaderMap,
@@ -192,10 +193,16 @@ fn json_with_scoped_etag<T: Serialize>(
 // Public USDT Endpoints
 // ---------------------------------------------------------------------------
 
-/// `GET /api/v1/usdt` — Clean aggregated USDT/IRT summary.
+#[derive(Debug, Deserialize)]
+pub struct UsdtSummaryQuery {
+    pub allow_degraded: Option<bool>,
+}
+
+/// `GET /api/v1/usdt` — Clean aggregated USDT/IRT summary (supports `?allow_degraded=true`).
 pub async fn get_usdt(
     State(state): State<AppState>,
     req_headers: HeaderMap,
+    ApiQuery(query): ApiQuery<UsdtSummaryQuery>,
 ) -> Result<Response, ApiError> {
     let trace_id = request_trace_id(&req_headers);
     let snap = state.snapshot_rx.borrow().clone();
@@ -211,8 +218,10 @@ pub async fn get_usdt(
         .with_retry_after(5));
     };
 
-    // Strict consistency with `/health/ready`: never return cacheable 200 OK when quorum is unmet (`CR-M17`).
-    if !usdt.stats.quorum_ok {
+    let allow_degraded = query.allow_degraded == Some(true);
+    // Strict consistency with `/health/ready`: never return cacheable 200 OK when quorum is unmet
+    // unless caller explicitly opts in with `?allow_degraded=true` (served with `Cache-Control: no-store`).
+    if !usdt.stats.quorum_ok && !allow_degraded {
         return Err(ApiError::new(
             ErrorCode::QuorumNotMet,
             format!(
@@ -235,14 +244,19 @@ pub async fn get_usdt(
         meta: build_meta(&snap, &cfg),
         stats: &usdt.stats,
     };
-    Ok(json_with_scoped_etag(
+    let mut res = json_with_scoped_etag(
         "usdt",
         SnapshotDomain::Usdt,
         &req_headers,
         &snap,
         &cfg,
         &body,
-    ))
+    );
+    if !usdt.stats.quorum_ok {
+        res.headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
+    Ok(res)
 }
 
 #[derive(Debug, Deserialize)]
@@ -673,9 +687,12 @@ pub async fn get_convert(
 #[derive(Debug, Deserialize)]
 pub struct DailyQuery {
     pub days: Option<usize>,
+    pub from: Option<String>,
+    pub to: Option<String>,
+    pub format: Option<String>,
 }
 
-/// `GET /api/v1/history/daily?days=7`
+/// `GET /api/v1/history/daily?days=7&from=YYYY-MM-DD&to=YYYY-MM-DD&format=json|csv`
 pub async fn get_history_daily(
     State(state): State<AppState>,
     req_headers: HeaderMap,
@@ -691,9 +708,42 @@ pub async fn get_history_daily(
             trace_id,
         ));
     }
+    if let Some(ref f) = query.from
+        && !is_valid_gregorian_day(f)
+    {
+        return Err(ApiError::new(
+            ErrorCode::InvalidQueryParam,
+            "from must be a valid Gregorian date matching YYYY-MM-DD",
+            "/api/v1/history/daily",
+            trace_id,
+        ));
+    }
+    if let Some(ref t) = query.to
+        && !is_valid_gregorian_day(t)
+    {
+        return Err(ApiError::new(
+            ErrorCode::InvalidQueryParam,
+            "to must be a valid Gregorian date matching YYYY-MM-DD",
+            "/api/v1/history/daily",
+            trace_id,
+        ));
+    }
+    let fmt = query
+        .format
+        .as_deref()
+        .unwrap_or("json")
+        .to_ascii_lowercase();
+    if fmt != "json" && fmt != "csv" {
+        return Err(ApiError::new(
+            ErrorCode::InvalidQueryParam,
+            "format must be one of: json, csv",
+            "/api/v1/history/daily",
+            trace_id,
+        ));
+    }
 
     let digest_hour = state.config_rx.borrow().http.digest_hour;
-    let rollups = state.store.query_daily(days).await.map_err(|_| {
+    let mut rollups = state.store.query_daily(days).await.map_err(|_| {
         ApiError::new(
             ErrorCode::InternalError,
             "Failed to query daily rollups.",
@@ -701,6 +751,35 @@ pub async fn get_history_daily(
             trace_id,
         )
     })?;
+
+    if let Some(ref from_d) = query.from {
+        rollups.retain(|r| r.day_gregorian.as_str() >= from_d.as_str());
+    }
+    if let Some(ref to_d) = query.to {
+        rollups.retain(|r| r.day_gregorian.as_str() <= to_d.as_str());
+    }
+
+    if fmt == "csv" {
+        use std::fmt::Write;
+        let mut csv = String::from(
+            "day_gregorian,day_jalali,open_toman,high_toman,low_toman,close_toman,avg_toman,sample_count\n",
+        );
+        for r in &rollups {
+            let _ = writeln!(
+                csv,
+                "{},{},{},{},{},{},{},{}",
+                csv_escape(&r.day_gregorian),
+                csv_escape(&r.day_jalali),
+                r.open_toman,
+                r.high_toman,
+                r.low_toman,
+                r.close_toman,
+                r.avg_toman,
+                r.sample_count
+            );
+        }
+        return Ok(csv_response(csv, "usdtapi-daily.csv"));
+    }
 
     #[derive(Serialize)]
     struct DailyResponse {
@@ -710,22 +789,28 @@ pub async fn get_history_daily(
         daily: Vec<crate::domain::DailyRollup>,
     }
 
-    Ok(Json(DailyResponse {
+    let mut res = Json(DailyResponse {
         days_requested: days,
         count: rollups.len(),
         digest_hour_tehran: digest_hour,
         daily: rollups,
     })
-    .into_response())
+    .into_response();
+    res.headers_mut().insert(
+        header::VARY,
+        HeaderValue::from_static("Accept, Accept-Encoding"),
+    );
+    Ok(res)
 }
 
 #[derive(Debug, Deserialize)]
 pub struct SamplesQuery {
     pub day: Option<String>,
     pub limit: Option<usize>,
+    pub format: Option<String>,
 }
 
-/// `GET /api/v1/history/samples?day=YYYY-MM-DD&limit=100`
+/// `GET /api/v1/history/samples?day=YYYY-MM-DD&limit=100&format=json|csv`
 pub async fn get_history_samples(
     State(state): State<AppState>,
     req_headers: HeaderMap,
@@ -751,6 +836,19 @@ pub async fn get_history_samples(
             trace_id,
         ));
     }
+    let fmt = query
+        .format
+        .as_deref()
+        .unwrap_or("json")
+        .to_ascii_lowercase();
+    if fmt != "json" && fmt != "csv" {
+        return Err(ApiError::new(
+            ErrorCode::InvalidQueryParam,
+            "format must be one of: json, csv",
+            "/api/v1/history/samples",
+            trace_id,
+        ));
+    }
 
     let samples = state
         .store
@@ -765,6 +863,31 @@ pub async fn get_history_samples(
             )
         })?;
 
+    if fmt == "csv" {
+        use std::fmt::Write;
+        let mut csv = String::from(
+            "ts_unix,ts_utc,ts_jalali,median_toman,best_buy_toman,best_sell_toman,trusted_count,mad_pct\n",
+        );
+        for s in &samples {
+            let sell_str = s
+                .best_sell_toman
+                .map_or_else(String::new, |v| v.to_string());
+            let _ = writeln!(
+                csv,
+                "{},{},{},{},{},{},{},{:.4}",
+                s.ts_unix,
+                csv_escape(&s.ts_utc),
+                csv_escape(&s.ts_jalali),
+                s.median_toman,
+                s.best_buy_toman,
+                sell_str,
+                s.trusted_count,
+                s.mad_pct
+            );
+        }
+        return Ok(csv_response(csv, "usdtapi-samples.csv"));
+    }
+
     #[derive(Serialize)]
     struct SamplesResponse {
         day: Option<String>,
@@ -772,44 +895,90 @@ pub async fn get_history_samples(
         samples: Vec<crate::domain::PriceSample>,
     }
 
-    Ok(Json(SamplesResponse {
+    let mut res = Json(SamplesResponse {
         day: query.day,
         count: samples.len(),
         samples,
     })
-    .into_response())
+    .into_response();
+    res.headers_mut().insert(
+        header::VARY,
+        HeaderValue::from_static("Accept, Accept-Encoding"),
+    );
+    Ok(res)
 }
 
 // ---------------------------------------------------------------------------
-// Real-Time SSE Stream
+// Real-Time Smart SSE Stream (`?events=`, `?min_delta_bps=`, `Last-Event-ID`)
 // ---------------------------------------------------------------------------
 
-/// `GET /api/v1/stream` — Zero-spawn bounded Server-Sent Events feed of live market updates.
+#[derive(Debug, Deserialize)]
+pub struct StreamQuery {
+    pub events: Option<String>,
+    pub min_delta_bps: Option<f64>,
+}
+
+/// `GET /api/v1/stream` — Zero-spawn bounded Server-Sent Events feed with replay & delta filter.
 pub async fn get_stream(
     State(state): State<AppState>,
     req_headers: HeaderMap,
+    ApiQuery(query): ApiQuery<StreamQuery>,
 ) -> Result<Response, ApiError> {
     let trace_id = request_trace_id(&req_headers);
+    let min_delta_bps = query.min_delta_bps.unwrap_or(0.0);
+    if !min_delta_bps.is_finite() || !(0.0..=5000.0).contains(&min_delta_bps) {
+        return Err(ApiError::new(
+            ErrorCode::InvalidQueryParam,
+            "min_delta_bps must be in range 0..=5000",
+            "/api/v1/stream",
+            trace_id,
+        ));
+    }
+
+    let allowed_events = query.events.as_deref().map(|raw| {
+        raw.split(',')
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+    });
+    let filter = SseFilter {
+        allowed_events: allowed_events.filter(|v| !v.is_empty()),
+        min_delta_bps,
+    };
+
     let max_clients = state.config_rx.borrow().http.max_sse_clients;
     let snap = state.snapshot_rx.borrow().clone();
 
-    let initial = Some(MarketStreamEvent {
-        event: "snapshot".to_owned(),
-        version: snap.version,
-        fetched_at_utc: snap.fetched_at_utc.clone(),
-        median_toman: snap.usdt.as_ref().map(|u| u.stats.median_toman),
-        best_buy_toman: snap.usdt.as_ref().map(|u| u.stats.best_buy_toman),
-        best_sell_toman: snap.usdt.as_ref().and_then(|u| u.stats.best_sell_toman),
-        trusted_count: snap.usdt.as_ref().map_or(0, |u| u.stats.trusted_count),
-        quorum_ok: snap.usdt.as_ref().is_some_and(|u| u.stats.quorum_ok),
-    });
+    let mut initial_events = Vec::new();
+    let last_event_id = req_headers
+        .get("last-event-id")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok());
+
+    if let Some(last_id) = last_event_id {
+        initial_events.extend(state.poller.replay_events_since(last_id).await);
+    }
+
+    if initial_events.is_empty() {
+        initial_events.push(MarketStreamEvent {
+            event: "snapshot".to_owned(),
+            version: snap.version,
+            fetched_at_utc: snap.fetched_at_utc.clone(),
+            median_toman: snap.usdt.as_ref().map(|u| u.stats.median_toman),
+            best_buy_toman: snap.usdt.as_ref().map(|u| u.stats.best_buy_toman),
+            best_sell_toman: snap.usdt.as_ref().and_then(|u| u.stats.best_sell_toman),
+            trusted_count: snap.usdt.as_ref().map_or(0, |u| u.stats.trusted_count),
+            quorum_ok: snap.usdt.as_ref().is_some_and(|u| u.stats.quorum_ok),
+        });
+    }
 
     let sse = subscribe_sse(
         &state.event_tx,
         state.shutdown_rx.clone(),
         state.metrics.clone(),
         max_clients,
-        initial,
+        initial_events,
+        filter,
     )
     .ok_or_else(|| {
         ApiError::new(
