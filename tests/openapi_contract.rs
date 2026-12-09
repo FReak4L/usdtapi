@@ -1,7 +1,7 @@
 //! Automated `OpenAPI` 3.1.0 and Error Catalog anti-drift contract tests.
 //!
 //! Ensures `openapi/openapi.json` and `docs/ERRORS.md` never fall behind
-//! registered Axum routes or `ErrorCode` variants.
+//! registered Axum routes, crate version, response schemas, or `ErrorCode` variants.
 
 #![allow(clippy::expect_used)]
 
@@ -17,6 +17,11 @@ fn openapi_is_valid_3_1_and_matches_all_registered_routes() {
         serde_json::from_str(OPENAPI_JSON).expect("valid openapi/openapi.json");
 
     assert_eq!(spec["openapi"].as_str(), Some("3.1.0"));
+    assert_eq!(
+        spec["info"]["version"].as_str(),
+        Some(env!("CARGO_PKG_VERSION")),
+        "openapi/openapi.json info.version must match Cargo.toml package version"
+    );
 
     let paths_obj = spec["paths"]
         .as_object()
@@ -35,6 +40,51 @@ fn openapi_is_valid_3_1_and_matches_all_registered_routes() {
     assert!(
         extra_in_spec.is_empty(),
         "Routes documented in openapi/openapi.json but not mounted in Axum: {extra_in_spec:?}"
+    );
+
+    // Every 200/201 operation response MUST define a typed `content` block (`CR-M18`).
+    for (path, item) in paths_obj {
+        let Some(methods) = item.as_object() else {
+            continue;
+        };
+        for (method, op) in methods {
+            if let Some(responses) = op["responses"].as_object() {
+                for code in ["200", "201"] {
+                    if let Some(resp) = responses.get(code) {
+                        assert!(
+                            resp.get("content")
+                                .and_then(serde_json::Value::as_object)
+                                .is_some_and(|c| !c.is_empty()),
+                            "{method} {path} response {code} is missing a content schema"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // Verify v0.2.0 schema additions (`tier2_only`, `default_currency_unit`, rollback `?version=`).
+    let quorum_enum = spec["components"]["schemas"]["QuorumTier"]["enum"]
+        .as_array()
+        .expect("QuorumTier enum");
+    assert!(
+        quorum_enum.iter().any(|v| v.as_str() == Some("tier2_only")),
+        "QuorumTier enum must include tier2_only"
+    );
+    assert!(
+        spec["components"]["schemas"]["ResponseMeta"]["properties"]
+            .get("default_currency_unit")
+            .is_some(),
+        "ResponseMeta must document default_currency_unit"
+    );
+    let rollback_params = spec["paths"]["/api/v1/admin/config/rollback"]["post"]["parameters"]
+        .as_array()
+        .expect("rollback parameters");
+    assert!(
+        rollback_params
+            .iter()
+            .any(|p| p["name"].as_str() == Some("version")),
+        "rollback endpoint must document ?version= query parameter"
     );
 }
 

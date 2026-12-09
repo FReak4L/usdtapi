@@ -18,7 +18,8 @@ use usdtapi::api::ratelimit::RateLimiter;
 use usdtapi::api::router::build_router;
 use usdtapi::config::{EnvConfig, RuntimeConfig};
 use usdtapi::domain::{
-    AssetCategory, CryptoAsset, MarketSnapshot, RawExchangeQuote, SourceId, SourceTier, TgjuAsset,
+    AssetCategory, CircuitState, CryptoAsset, MarketSnapshot, RawExchangeQuote, SourceHealth,
+    SourceId, SourceTier, TgjuAsset,
 };
 use usdtapi::jalali::{format_jalali_tehran, format_rfc3339_utc, now_unix_secs};
 use usdtapi::poller::{MarketPoller, MarketStreamEvent};
@@ -26,7 +27,14 @@ use usdtapi::quality::{QualityParams, evaluate_usdt_quotes};
 use usdtapi::sources::build_http_client;
 use usdtapi::storage::Store;
 
-fn build_test_app(admin_key: Option<&str>) -> (axum::Router, Store) {
+fn build_test_app_full(
+    admin_key: Option<&str>,
+) -> (
+    axum::Router,
+    Store,
+    Arc<MetricsRegistry>,
+    watch::Sender<bool>,
+) {
     let now = now_unix_secs();
     let store = Store::open(":memory:").expect("in-memory sqlite");
     let runtime_cfg = RuntimeConfig::default();
@@ -131,12 +139,45 @@ fn build_test_app(admin_key: Option<&str>) -> (axum::Router, Store) {
             change_pct: 0.34,
             updated_time: "19:00".to_owned(),
         }],
-        sources: Vec::new(),
+        sources: vec![
+            SourceHealth {
+                id: SourceId::Nobitex,
+                tier: SourceTier::Tier1Direct,
+                enabled: true,
+                poll_interval_sec: 30,
+                timeout_ms: 4_000,
+                circuit_state: CircuitState::Closed,
+                consecutive_failures: 0,
+                last_success_unix: Some(now),
+                last_success_utc: Some(format_rfc3339_utc(now)),
+                last_error: None,
+                last_latency_ms: Some(120),
+                last_quote_count: 1,
+                etag_hits: 3,
+                next_retry_unix: None,
+            },
+            SourceHealth {
+                id: SourceId::Wallex,
+                tier: SourceTier::Tier1Direct,
+                enabled: true,
+                poll_interval_sec: 30,
+                timeout_ms: 4_000,
+                circuit_state: CircuitState::Closed,
+                consecutive_failures: 1,
+                last_success_unix: Some(now - 10),
+                last_success_utc: Some(format_rfc3339_utc(now - 10)),
+                last_error: None,
+                last_latency_ms: Some(180),
+                last_quote_count: 1,
+                etag_hits: 7,
+                next_retry_unix: None,
+            },
+        ],
     };
 
     let (snapshot_tx, snapshot_rx) = watch::channel(Arc::new(snap));
     let (event_tx, _) = broadcast::channel::<MarketStreamEvent>(32);
-    let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let (poller_settings_tx, poller_settings_rx) =
         watch::channel(Arc::new(runtime_cfg.to_poller_settings()));
     let client = build_http_client(None).expect("reqwest client");
@@ -158,6 +199,7 @@ fn build_test_app(admin_key: Option<&str>) -> (axum::Router, Store) {
         cors_origins: "*".to_owned(),
     };
 
+    let metrics = Arc::new(MetricsRegistry::new());
     let state = AppState {
         env: Arc::new(env),
         store: store.clone(),
@@ -169,10 +211,15 @@ fn build_test_app(admin_key: Option<&str>) -> (axum::Router, Store) {
         config_write_lock: Arc::new(Mutex::new(())),
         poller_settings_tx,
         rate_limiter: Arc::new(RateLimiter::new()),
-        metrics: Arc::new(MetricsRegistry::new()),
+        metrics: Arc::clone(&metrics),
     };
 
-    (build_router(state), store)
+    (build_router(state), store, metrics, shutdown_tx)
+}
+
+fn build_test_app(admin_key: Option<&str>) -> (axum::Router, Store) {
+    let (app, store, _metrics, _shutdown_tx) = build_test_app_full(admin_key);
+    (app, store)
 }
 
 async fn read_json(res: axum::response::Response) -> serde_json::Value {
@@ -303,4 +350,264 @@ async fn exchanges_pagination_top_convert_markets_and_metrics_work() {
     );
     let nf_json = read_json(nf).await;
     assert_eq!(nf_json["error_code"], "RESOURCE_NOT_FOUND");
+}
+
+#[tokio::test]
+async fn prometheus_metrics_are_contiguous_have_help_type_and_no_429_double_count() {
+    use std::collections::HashSet;
+
+    let (app, _store, metrics, _shutdown) = build_test_app_full(None);
+    metrics.observe_http(429, 0.012);
+
+    let res = app
+        .oneshot(Request::get("/metrics").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = String::from_utf8(
+        axum::body::to_bytes(res.into_body(), 1024 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+
+    // Ensure no class="429" inside usdtapi_http_responses_total and dedicated rate-limited counter exists.
+    assert!(!body.contains("usdtapi_http_responses_total{class=\"429\"}"));
+    assert!(body.contains("usdtapi_http_rate_limited_total 1"));
+    assert!(body.contains("usdtapi_webhooks_delivered_total 0"));
+    assert!(body.contains("usdtapi_webhooks_failed_total 0"));
+
+    // Verify strict Prometheus 0.0.4 contiguous metric family grouping and HELP/TYPE pairs.
+    let mut seen_families = HashSet::new();
+    let mut help_families = HashSet::new();
+    let mut type_families = HashSet::new();
+    let mut current_family: Option<String> = None;
+
+    for line in body.lines().filter(|l| !l.trim().is_empty()) {
+        if let Some(rest) = line.strip_prefix("# HELP ") {
+            let name = rest.split_whitespace().next().unwrap().to_owned();
+            assert!(
+                help_families.insert(name.clone()),
+                "duplicate # HELP for {name}"
+            );
+        } else if let Some(rest) = line.strip_prefix("# TYPE ") {
+            let name = rest.split_whitespace().next().unwrap().to_owned();
+            assert!(
+                type_families.insert(name.clone()),
+                "duplicate # TYPE for {name}"
+            );
+        } else {
+            let raw_name = line.split(['{', ' ']).next().unwrap();
+            let family = raw_name
+                .strip_suffix("_bucket")
+                .or_else(|| raw_name.strip_suffix("_sum"))
+                .or_else(|| raw_name.strip_suffix("_count"))
+                .unwrap_or(raw_name)
+                .to_owned();
+
+            if current_family.as_deref() != Some(family.as_str()) {
+                assert!(
+                    seen_families.insert(family.clone()),
+                    "interleaved Prometheus metric family detected: {family}"
+                );
+                current_family = Some(family.clone());
+            }
+            assert!(
+                help_families.contains(&family) && type_families.contains(&family),
+                "metric {family} emitted without preceding # HELP and # TYPE"
+            );
+        }
+    }
+
+    assert!(seen_families.contains("usdtapi_source_consecutive_failures"));
+    assert!(seen_families.contains("usdtapi_source_etag_hits_total"));
+}
+
+#[tokio::test]
+async fn scoped_weak_etag_isolates_query_parameters_and_prevents_false_304() {
+    let (app, _) = build_test_app(None);
+
+    let r1 = app
+        .clone()
+        .oneshot(
+            Request::get("/api/v1/usdt/exchanges?limit=2&offset=0")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), StatusCode::OK);
+    let etag1 = r1
+        .headers()
+        .get(header::ETAG)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert!(etag1.starts_with("W/\""), "expected Weak ETag, got {etag1}");
+
+    // Different pagination query with first ETag MUST return 200 OK (never false 304).
+    let r2 = app
+        .clone()
+        .oneshot(
+            Request::get("/api/v1/usdt/exchanges?limit=4&offset=1")
+                .header(header::IF_NONE_MATCH, &etag1)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), StatusCode::OK);
+    let etag2 = r2
+        .headers()
+        .get(header::ETAG)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(etag1, etag2);
+
+    // Repeating exact same query with matching ETag returns 304 Not Modified.
+    let r3 = app
+        .oneshot(
+            Request::get("/api/v1/usdt/exchanges?limit=2&offset=0")
+                .header(header::IF_NONE_MATCH, &etag1)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r3.status(), StatusCode::NOT_MODIFIED);
+}
+
+#[tokio::test]
+async fn extractor_and_method_rejections_return_rfc9457_problem_json() {
+    let (app, _) = build_test_app(None);
+
+    // Missing required query params on /api/v1/convert -> RFC 9457 400
+    let bad_convert = app
+        .clone()
+        .oneshot(Request::get("/api/v1/convert").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(bad_convert.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        bad_convert
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "application/problem+json; charset=utf-8"
+    );
+    assert_eq!(
+        read_json(bad_convert).await["error_code"],
+        "INVALID_QUERY_PARAM"
+    );
+
+    // Impossible Gregorian calendar date 2026-02-30 -> RFC 9457 400
+    let bad_day = app
+        .clone()
+        .oneshot(
+            Request::get("/api/v1/history/samples?day=2026-02-30")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_day.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        bad_day
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "application/problem+json; charset=utf-8"
+    );
+    assert_eq!(
+        read_json(bad_day).await["error_code"],
+        "INVALID_QUERY_PARAM"
+    );
+
+    // Unsupported HTTP method DELETE /api/v1/usdt -> RFC 9457 405
+    let bad_method = app
+        .oneshot(Request::delete("/api/v1/usdt").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(bad_method.status(), StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(
+        bad_method
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "application/problem+json; charset=utf-8"
+    );
+}
+
+#[tokio::test]
+async fn docs_endpoint_sets_strict_csp_and_pinned_scalar_version() {
+    let (app, _) = build_test_app(None);
+
+    let res = app
+        .oneshot(Request::get("/docs").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let csp = res
+        .headers()
+        .get(header::CONTENT_SECURITY_POLICY)
+        .expect("CSP header")
+        .to_str()
+        .unwrap();
+    assert!(csp.contains("frame-ancestors 'none'"));
+    assert_eq!(
+        res.headers()
+            .get(header::X_CONTENT_TYPE_OPTIONS)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "nosniff"
+    );
+
+    let html = String::from_utf8(
+        axum::body::to_bytes(res.into_body(), 1024 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(html.contains("@scalar/api-reference@1.25.120"));
+}
+
+#[tokio::test]
+async fn sse_stream_terminates_cleanly_on_shutdown_and_decrements_clients() {
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    let (app, _store, metrics, shutdown_tx) = build_test_app_full(None);
+
+    let res = app
+        .oneshot(Request::get("/api/v1/stream").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(metrics.sse_active_clients.load(Ordering::Relaxed), 1);
+
+    // Signal graceful shutdown; body stream must finish promptly without hanging.
+    let _ = shutdown_tx.send(true);
+    let bytes = tokio::time::timeout(
+        Duration::from_secs(2),
+        axum::body::to_bytes(res.into_body(), 1024 * 1024),
+    )
+    .await
+    .expect("SSE stream did not close on shutdown")
+    .expect("SSE body bytes");
+
+    let text = String::from_utf8(bytes.to_vec()).unwrap();
+    assert!(text.contains("event: snapshot"));
+    assert_eq!(metrics.sse_active_clients.load(Ordering::Relaxed), 0);
 }

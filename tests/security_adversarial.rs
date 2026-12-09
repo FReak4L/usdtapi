@@ -241,3 +241,149 @@ async fn rate_limiter_enforces_429_with_ietf_headers() {
         "RATE_LIMIT_EXCEEDED"
     );
 }
+
+#[tokio::test]
+async fn pre_auth_middleware_blocks_unauthenticated_invalid_json_before_extractor() {
+    // 1. Key unset -> 403 ADMIN_API_DISABLED even with malformed JSON body.
+    let app_unset = build_sec_app(None, 30);
+    let r_disabled = app_unset
+        .oneshot(
+            Request::post("/api/v1/alerts")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from("{malformed-json"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_disabled.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        read_json(r_disabled).await["error_code"],
+        "ADMIN_API_DISABLED"
+    );
+
+    // 2. Key set, missing Authorization -> 401 AUTH_MISSING_OR_INVALID + WWW-Authenticate: Bearer.
+    let app_auth = build_sec_app(Some(VALID_ADMIN_KEY), 30);
+    let r_unauth = app_auth
+        .oneshot(
+            Request::post("/api/v1/alerts")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from("{malformed-json"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_unauth.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        r_unauth
+            .headers()
+            .get(header::WWW_AUTHENTICATE)
+            .expect("WWW-Authenticate header")
+            .to_str()
+            .unwrap(),
+        "Bearer"
+    );
+    assert_eq!(
+        read_json(r_unauth).await["error_code"],
+        "AUTH_MISSING_OR_INVALID"
+    );
+}
+
+#[tokio::test]
+async fn bearer_scheme_is_case_insensitive_and_failed_auth_triggers_lockout() {
+    let app = build_sec_app(Some(VALID_ADMIN_KEY), 30);
+
+    // Lowercase `bearer` scheme is RFC 9110 compliant and must succeed.
+    let ok = app
+        .clone()
+        .oneshot(
+            Request::get("/api/v1/admin/config")
+                .header("x-forwarded-for", "198.51.100.10")
+                .header(header::AUTHORIZATION, format!("bearer {VALID_ADMIN_KEY}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), StatusCode::OK);
+
+    // 5 failed auth attempts from another IP -> 6th attempt locked out with 429.
+    for _ in 0..5 {
+        let bad = app
+            .clone()
+            .oneshot(
+                Request::get("/api/v1/admin/config")
+                    .header("x-forwarded-for", "198.51.100.77")
+                    .header(
+                        header::AUTHORIZATION,
+                        "Bearer wrong-key-11111111111111111111111111",
+                    )
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    let locked = app
+        .oneshot(
+            Request::get("/api/v1/admin/config")
+                .header("x-forwarded-for", "198.51.100.77")
+                .header(header::AUTHORIZATION, format!("Bearer {VALID_ADMIN_KEY}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(locked.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(locked.headers().contains_key(header::RETRY_AFTER));
+    assert_eq!(read_json(locked).await["error_code"], "RATE_LIMIT_EXCEEDED");
+}
+
+#[tokio::test]
+async fn config_rollback_supports_explicit_version_query_param() {
+    let app = build_sec_app(Some(VALID_ADMIN_KEY), 30);
+
+    // Seed version 2 (nobitex = 25s)
+    let p1 = app
+        .clone()
+        .oneshot(
+            Request::patch("/api/v1/admin/sources/nobitex")
+                .header(header::AUTHORIZATION, format!("Bearer {VALID_ADMIN_KEY}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"poll_interval_sec":25}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(p1.status(), StatusCode::OK);
+    let v2 = read_json(p1).await["version"].as_u64().unwrap();
+
+    // Seed version 3 (nobitex = 90s)
+    let p2 = app
+        .clone()
+        .oneshot(
+            Request::patch("/api/v1/admin/sources/nobitex")
+                .header(header::AUTHORIZATION, format!("Bearer {VALID_ADMIN_KEY}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"poll_interval_sec":90}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(p2.status(), StatusCode::OK);
+
+    // Roll back explicitly to v2
+    let rb = app
+        .oneshot(
+            Request::post(format!("/api/v1/admin/config/rollback?version={v2}"))
+                .header(header::AUTHORIZATION, format!("Bearer {VALID_ADMIN_KEY}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rb.status(), StatusCode::OK);
+    let rb_json = read_json(rb).await;
+    assert_eq!(rb_json["sources"]["nobitex"]["poll_interval_sec"], 25);
+}
