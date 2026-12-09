@@ -16,7 +16,7 @@ use usdtapi::api::AppState;
 use usdtapi::api::metrics::MetricsRegistry;
 use usdtapi::api::ratelimit::RateLimiter;
 use usdtapi::api::router::build_router;
-use usdtapi::config::{EnvConfig, RuntimeConfig};
+use usdtapi::config::{EnvConfig, IpNet, RuntimeConfig};
 use usdtapi::domain::{
     AssetCategory, CircuitState, CryptoAsset, MarketSnapshot, RawExchangeQuote, SourceHealth,
     SourceId, SourceTier, TgjuAsset,
@@ -204,7 +204,7 @@ fn build_test_app_full(
         metrics_token: None,
         webhook_secret: None,
         upstream_proxy_url: None,
-        trusted_proxies: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+        trusted_proxies: vec![IpNet::from(IpAddr::V4(Ipv4Addr::LOCALHOST))],
         log_format: "text".to_owned(),
         cors_origins: "*".to_owned(),
     };

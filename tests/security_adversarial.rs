@@ -20,7 +20,7 @@ use usdtapi::api::AppState;
 use usdtapi::api::metrics::MetricsRegistry;
 use usdtapi::api::ratelimit::RateLimiter;
 use usdtapi::api::router::build_router;
-use usdtapi::config::{EnvConfig, RuntimeConfig};
+use usdtapi::config::{EnvConfig, IpNet, RuntimeConfig};
 use usdtapi::domain::MarketSnapshot;
 use usdtapi::jalali::now_unix_secs;
 use usdtapi::poller::{MarketPoller, MarketStreamEvent};
@@ -58,7 +58,7 @@ fn build_sec_app_with_store(admin_key: Option<&str>, burst: u32) -> (axum::Route
             metrics_token: None,
             webhook_secret: Some("super_secret_hmac_signing_key_32b".to_owned()),
             upstream_proxy_url: None,
-            trusted_proxies: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+            trusted_proxies: vec![IpNet::from(IpAddr::V4(Ipv4Addr::LOCALHOST))],
             log_format: "text".to_owned(),
             cors_origins: "*".to_owned(),
         }),
