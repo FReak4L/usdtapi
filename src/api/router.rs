@@ -26,6 +26,7 @@ use tower_http::trace::{DefaultMakeSpan, DefaultOnResponse, TraceLayer};
 use crate::api::AppState;
 use crate::api::auth::{AdminActor, require_admin_bearer};
 use crate::api::error::{ApiError, ErrorCode};
+use crate::api::flex;
 use crate::api::handlers;
 use crate::api::ratelimit::extract_client_ip;
 use crate::jalali::now_unix_secs;
@@ -34,13 +35,19 @@ use crate::jalali::now_unix_secs;
 pub const REGISTERED_API_PATHS: &[&str] = &[
     "/api/v1/usdt",
     "/api/v1/usdt/exchanges",
+    "/api/v1/usdt/exchanges/{slug}",
     "/api/v1/usdt/top",
     "/api/v1/usdt/excluded",
+    "/api/v1/usdt/validators",
+    "/api/v1/usdt/arbitrage",
+    "/api/v1/assets",
     "/api/v1/markets",
     "/api/v1/markets/crypto",
     "/api/v1/markets/gold",
     "/api/v1/markets/fiat",
+    "/api/v1/markets/{category}/{symbol}",
     "/api/v1/convert",
+    "/api/v1/convert/batch",
     "/api/v1/history/daily",
     "/api/v1/history/samples",
     "/api/v1/stream",
@@ -119,13 +126,25 @@ pub fn build_router(state: AppState) -> Router {
         // Public USDT & Market API
         .route("/api/v1/usdt", get(handlers::get_usdt))
         .route("/api/v1/usdt/exchanges", get(handlers::get_usdt_exchanges))
+        .route(
+            "/api/v1/usdt/exchanges/{slug}",
+            get(flex::get_usdt_exchange_detail),
+        )
         .route("/api/v1/usdt/top", get(handlers::get_usdt_top))
         .route("/api/v1/usdt/excluded", get(handlers::get_usdt_excluded))
+        .route("/api/v1/usdt/validators", get(flex::get_usdt_validators))
+        .route("/api/v1/usdt/arbitrage", get(flex::get_usdt_arbitrage))
+        .route("/api/v1/assets", get(flex::get_assets))
         .route("/api/v1/markets", get(handlers::get_markets))
         .route("/api/v1/markets/crypto", get(handlers::get_markets_crypto))
         .route("/api/v1/markets/gold", get(handlers::get_markets_gold))
         .route("/api/v1/markets/fiat", get(handlers::get_markets_fiat))
+        .route(
+            "/api/v1/markets/{category}/{symbol}",
+            get(flex::get_market_asset),
+        )
         .route("/api/v1/convert", get(handlers::get_convert))
+        .route("/api/v1/convert/batch", post(flex::post_convert_batch))
         .route("/api/v1/history/daily", get(handlers::get_history_daily))
         .route(
             "/api/v1/history/samples",
@@ -313,6 +332,8 @@ async fn rate_limit_and_metrics_middleware(
     if let Some(d) = decision {
         attach_ratelimit_headers(res.headers_mut(), d);
     }
+    res.headers_mut()
+        .insert("x-api-version", HeaderValue::from_static("1"));
 
     state
         .metrics
