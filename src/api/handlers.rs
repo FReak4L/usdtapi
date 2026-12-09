@@ -1,25 +1,24 @@
 #![allow(clippy::items_after_statements)]
-//! HTTP handlers for all public market endpoints, conversion calculator,
-//! historical OHLC/samples, SSE streaming, alerts, hyper-flexible admin Runtime Config,
-//! observability, and OpenAPI/Scalar documentation.
-
-use std::sync::Arc;
+//! HTTP handlers for all public market, converter, history, SSE, alert, admin,
+//! observability, and documentation routes.
 
 use axum::Json;
-use axum::extract::{Path, Query, State};
+use axum::extract::{Extension, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 
 use crate::alerts::{CreateAlertRequest, validate_webhook_url};
 use crate::api::AppState;
-use crate::api::auth::{require_admin_bearer, require_optional_bearer};
-use crate::api::error::{ApiError, ErrorCode};
+use crate::api::auth::{AdminActor, require_optional_bearer};
+use crate::api::error::{ApiError, ApiJson, ApiPath, ApiQuery, ErrorCode};
 use crate::api::stream::subscribe_sse;
 use crate::config::{RuntimeConfig, RuntimeConfigPatch, SourcePatch, ValidationViolation};
 use crate::convert::{ConversionMetric, ConvertError, convert_assets};
-use crate::domain::{MarketSnapshot, QuoteFlag, SourceId, TrustedExchange};
-use crate::jalali::{format_jalali_tehran, format_rfc3339_utc, now_unix_secs};
+use crate::domain::{DataFreshness, MarketSnapshot, QuoteFlag, SourceId, TrustedExchange};
+use crate::jalali::{
+    format_jalali_tehran, format_rfc3339_utc, is_valid_gregorian_day, now_unix_secs,
+};
 use crate::poller::{ManualPollResult, MarketStreamEvent};
 
 /// Static `OpenAPI` 3.1.0 specification embedded directly into the binary (zero `utoipa` bloat).
@@ -34,7 +33,7 @@ const SCALAR_DOCS_HTML: &str = r#"<!doctype html>
 </head>
 <body>
   <script id="api-reference" data-url="/openapi.json"></script>
-  <script src="https://cdn.jsdelivr.net/npm/@scalar/api-reference"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@scalar/api-reference@1.25.120" crossorigin="anonymous"></script>
 </body>
 </html>"#;
 
@@ -47,20 +46,21 @@ pub struct ResponseMeta {
     pub age_sec: i64,
     pub freshness: &'static str,
     pub source_status: &'static str,
+    pub default_currency_unit: String,
     pub disclaimer: &'static str,
 }
 
-fn build_meta(snap: &MarketSnapshot, max_fresh_age_sec: i64) -> ResponseMeta {
-    let now = now_unix_secs();
-    let age_sec = snap
-        .usdt
+fn effective_usdt_timestamp(snap: &MarketSnapshot) -> i64 {
+    snap.usdt
         .as_ref()
-        .map_or_else(
-            || now.saturating_sub(snap.fetched_at_unix),
-            |u| now.saturating_sub(u.fetched_at_unix),
-        )
-        .max(0);
-    let freshness = snap.freshness(now, max_fresh_age_sec).as_str();
+        .map_or(snap.fetched_at_unix, |u| u.fetched_at_unix)
+}
+
+fn build_meta(snap: &MarketSnapshot, cfg: &RuntimeConfig) -> ResponseMeta {
+    let now = now_unix_secs();
+    let ts = effective_usdt_timestamp(snap);
+    let age_sec = now.saturating_sub(ts).max(0);
+    let freshness = snap.freshness(now, cfg.http.max_fresh_age_sec).as_str();
     let source_status = snap
         .usdt
         .as_ref()
@@ -68,11 +68,12 @@ fn build_meta(snap: &MarketSnapshot, max_fresh_age_sec: i64) -> ResponseMeta {
 
     ResponseMeta {
         version: snap.version,
-        fetched_at_utc: snap.fetched_at_utc.clone(),
-        fetched_at_jalali: snap.fetched_at_jalali.clone(),
+        fetched_at_utc: format_rfc3339_utc(ts),
+        fetched_at_jalali: format_jalali_tehran(ts),
         age_sec,
         freshness,
         source_status,
+        default_currency_unit: cfg.http.default_currency_unit.clone(),
         disclaimer: "Informational market aggregation only; not financial advice.",
     }
 }
@@ -84,25 +85,47 @@ fn request_trace_id(headers: &HeaderMap) -> String {
         .map_or_else(|| format!("req_{}", now_unix_secs()), ToOwned::to_owned)
 }
 
+/// Deterministic FNV-1a 64-bit hash used to scope Weak `ETags` by route, query parameters,
+/// snapshot state, and active config version (`CR-H6`).
+fn fnv1a_64(input: &str) -> u64 {
+    let mut hash = 0xCBF2_9CE4_8422_2325u64;
+    for b in input.bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01B3);
+    }
+    hash
+}
+
+fn scoped_weak_etag(scope: &str, snap: &MarketSnapshot, cfg: &RuntimeConfig) -> String {
+    let base = snap.etag();
+    let combined = format!("{scope}|{}|cfg{}", base, cfg.version);
+    format!("W/\"v{}-{:016x}\"", snap.version, fnv1a_64(&combined))
+}
+
 fn attach_cache_and_freshness_headers(
     headers: &mut HeaderMap,
+    etag: &str,
     snap: &MarketSnapshot,
     cfg: &RuntimeConfig,
 ) {
     let now = now_unix_secs();
-    let age = now.saturating_sub(snap.fetched_at_unix).max(0);
-    let etag = snap.etag();
-    let cc = format!(
-        "public, max-age={}, stale-while-revalidate={}",
-        cfg.http.cache_max_age_sec, cfg.http.stale_while_revalidate_sec
-    );
-    let freshness = snap.freshness(now, cfg.http.max_fresh_age_sec).as_str();
+    let ts = effective_usdt_timestamp(snap);
+    let age = now.saturating_sub(ts).max(0);
+    let freshness_enum = snap.freshness(now, cfg.http.max_fresh_age_sec);
+    let cc = if freshness_enum == DataFreshness::Fresh {
+        format!(
+            "public, max-age={}, stale-while-revalidate={}",
+            cfg.http.cache_max_age_sec, cfg.http.stale_while_revalidate_sec
+        )
+    } else {
+        "no-cache".to_owned()
+    };
     let src_status = snap
         .usdt
         .as_ref()
         .map_or("unavailable", |u| u.stats.quorum_tier.as_header_str());
 
-    if let Ok(v) = HeaderValue::from_str(&etag) {
+    if let Ok(v) = HeaderValue::from_str(etag) {
         headers.insert(header::ETAG, v);
     }
     if let Ok(v) = HeaderValue::from_str(&cc) {
@@ -111,7 +134,10 @@ fn attach_cache_and_freshness_headers(
     if let Ok(v) = HeaderValue::from_str(&age.to_string()) {
         headers.insert(header::AGE, v);
     }
-    headers.insert("x-data-freshness", HeaderValue::from_static(freshness));
+    headers.insert(
+        "x-data-freshness",
+        HeaderValue::from_static(freshness_enum.as_str()),
+    );
     headers.insert("x-source-status", HeaderValue::from_static(src_status));
 }
 
@@ -122,27 +148,29 @@ fn etag_matches(req_headers: &HeaderMap, etag: &str) -> bool {
     else {
         return false;
     };
+    let target = etag.trim().trim_start_matches("W/");
     inm.split(',').any(|part| {
         let trimmed = part.trim().trim_start_matches("W/");
-        trimmed == etag || trimmed == "*"
+        trimmed == target || trimmed == "*"
     })
 }
 
-fn json_with_snapshot_headers<T: Serialize>(
+fn json_with_scoped_etag<T: Serialize>(
+    scope: &str,
     req_headers: &HeaderMap,
     snap: &MarketSnapshot,
     cfg: &RuntimeConfig,
     payload: &T,
 ) -> Response {
-    let etag = snap.etag();
+    let etag = scoped_weak_etag(scope, snap, cfg);
     if etag_matches(req_headers, &etag) {
         let mut res = StatusCode::NOT_MODIFIED.into_response();
-        attach_cache_and_freshness_headers(res.headers_mut(), snap, cfg);
+        attach_cache_and_freshness_headers(res.headers_mut(), &etag, snap, cfg);
         return res;
     }
 
     let mut res = Json(payload).into_response();
-    attach_cache_and_freshness_headers(res.headers_mut(), snap, cfg);
+    attach_cache_and_freshness_headers(res.headers_mut(), &etag, snap, cfg);
     res
 }
 
@@ -169,7 +197,8 @@ pub async fn get_usdt(
         .with_retry_after(5));
     };
 
-    if !usdt.stats.quorum_ok && usdt.stats.median_toman <= 0 {
+    // Strict consistency with `/health/ready`: never return cacheable 200 OK when quorum is unmet (`CR-M17`).
+    if !usdt.stats.quorum_ok {
         return Err(ApiError::new(
             ErrorCode::QuorumNotMet,
             format!(
@@ -189,10 +218,16 @@ pub async fn get_usdt(
     }
 
     let body = UsdtSummaryResponse {
-        meta: build_meta(&snap, cfg.http.max_fresh_age_sec),
+        meta: build_meta(&snap, &cfg),
         stats: &usdt.stats,
     };
-    Ok(json_with_snapshot_headers(&req_headers, &snap, &cfg, &body))
+    Ok(json_with_scoped_etag(
+        "usdt",
+        &req_headers,
+        &snap,
+        &cfg,
+        &body,
+    ))
 }
 
 #[derive(Debug, Deserialize)]
@@ -210,7 +245,7 @@ pub struct ExchangesQuery {
 pub async fn get_usdt_exchanges(
     State(state): State<AppState>,
     req_headers: HeaderMap,
-    Query(query): Query<ExchangesQuery>,
+    ApiQuery(query): ApiQuery<ExchangesQuery>,
 ) -> Result<Response, ApiError> {
     let trace_id = request_trace_id(&req_headers);
     let snap = state.snapshot_rx.borrow().clone();
@@ -313,8 +348,14 @@ pub async fn get_usdt_exchanges(
         exchanges: Vec<&'a TrustedExchange>,
     }
 
+    let scope = format!(
+        "exchanges|q={}|src={}|sort={sort_key}|ord={order}|del={include_delayed}|lim={limit}|off={offset}",
+        needle.as_deref().unwrap_or(""),
+        source_filter.map_or("", SourceId::as_str),
+    );
+
     let body = ExchangesResponse {
-        meta: build_meta(&snap, cfg.http.max_fresh_age_sec),
+        meta: build_meta(&snap, &cfg),
         pagination: Pagination {
             limit,
             offset,
@@ -323,7 +364,13 @@ pub async fn get_usdt_exchanges(
         },
         exchanges: page,
     };
-    Ok(json_with_snapshot_headers(&req_headers, &snap, &cfg, &body))
+    Ok(json_with_scoped_etag(
+        &scope,
+        &req_headers,
+        &snap,
+        &cfg,
+        &body,
+    ))
 }
 
 #[derive(Debug, Deserialize)]
@@ -335,7 +382,7 @@ pub struct TopQuery {
 pub async fn get_usdt_top(
     State(state): State<AppState>,
     req_headers: HeaderMap,
-    Query(query): Query<TopQuery>,
+    ApiQuery(query): ApiQuery<TopQuery>,
 ) -> Result<Response, ApiError> {
     let trace_id = request_trace_id(&req_headers);
     let n = query.n.unwrap_or(5);
@@ -379,12 +426,19 @@ pub async fn get_usdt_top(
         best_sell: Vec<&'a TrustedExchange>,
     }
 
+    let scope = format!("top|n={n}");
     let body = TopResponse {
-        meta: build_meta(&snap, cfg.http.max_fresh_age_sec),
+        meta: build_meta(&snap, &cfg),
         best_buy,
         best_sell,
     };
-    Ok(json_with_snapshot_headers(&req_headers, &snap, &cfg, &body))
+    Ok(json_with_scoped_etag(
+        &scope,
+        &req_headers,
+        &snap,
+        &cfg,
+        &body,
+    ))
 }
 
 /// `GET /api/v1/usdt/excluded` — Full quality transparency: rejected quotes, bad bids & thresholds.
@@ -416,14 +470,20 @@ pub async fn get_usdt_excluded(
     }
 
     let body = ExcludedResponse {
-        meta: build_meta(&snap, cfg.http.max_fresh_age_sec),
+        meta: build_meta(&snap, &cfg),
         thresholds: &cfg.quality,
         mad_pct: usdt.stats.mad_pct,
         band_pct: usdt.stats.band_pct,
         excluded: &usdt.excluded,
         bad_bids: &usdt.bad_bids,
     };
-    Ok(json_with_snapshot_headers(&req_headers, &snap, &cfg, &body))
+    Ok(json_with_scoped_etag(
+        "excluded",
+        &req_headers,
+        &snap,
+        &cfg,
+        &body,
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -445,13 +505,13 @@ pub async fn get_markets(State(state): State<AppState>, req_headers: HeaderMap) 
     }
 
     let body = MarketsResponse {
-        meta: build_meta(&snap, cfg.http.max_fresh_age_sec),
+        meta: build_meta(&snap, &cfg),
         usdt: snap.usdt.as_ref().map(|u| &u.stats),
         crypto: &snap.crypto,
         gold: &snap.gold,
         fiat: &snap.fiat,
     };
-    json_with_snapshot_headers(&req_headers, &snap, &cfg, &body)
+    json_with_scoped_etag("markets", &req_headers, &snap, &cfg, &body)
 }
 
 /// `GET /api/v1/markets/crypto`
@@ -465,10 +525,10 @@ pub async fn get_markets_crypto(State(state): State<AppState>, req_headers: Head
         assets: &'a [crate::domain::CryptoAsset],
     }
     let body = CryptoResponse {
-        meta: build_meta(&snap, cfg.http.max_fresh_age_sec),
+        meta: build_meta(&snap, &cfg),
         assets: &snap.crypto,
     };
-    json_with_snapshot_headers(&req_headers, &snap, &cfg, &body)
+    json_with_scoped_etag("markets-crypto", &req_headers, &snap, &cfg, &body)
 }
 
 /// `GET /api/v1/markets/gold`
@@ -482,10 +542,10 @@ pub async fn get_markets_gold(State(state): State<AppState>, req_headers: Header
         assets: &'a [crate::domain::TgjuAsset],
     }
     let body = GoldResponse {
-        meta: build_meta(&snap, cfg.http.max_fresh_age_sec),
+        meta: build_meta(&snap, &cfg),
         assets: &snap.gold,
     };
-    json_with_snapshot_headers(&req_headers, &snap, &cfg, &body)
+    json_with_scoped_etag("markets-gold", &req_headers, &snap, &cfg, &body)
 }
 
 /// `GET /api/v1/markets/fiat`
@@ -499,10 +559,10 @@ pub async fn get_markets_fiat(State(state): State<AppState>, req_headers: Header
         assets: &'a [crate::domain::TgjuAsset],
     }
     let body = FiatResponse {
-        meta: build_meta(&snap, cfg.http.max_fresh_age_sec),
+        meta: build_meta(&snap, &cfg),
         assets: &snap.fiat,
     };
-    json_with_snapshot_headers(&req_headers, &snap, &cfg, &body)
+    json_with_scoped_etag("markets-fiat", &req_headers, &snap, &cfg, &body)
 }
 
 // ---------------------------------------------------------------------------
@@ -521,7 +581,7 @@ pub struct ConvertQuery {
 pub async fn get_convert(
     State(state): State<AppState>,
     req_headers: HeaderMap,
-    Query(query): Query<ConvertQuery>,
+    ApiQuery(query): ApiQuery<ConvertQuery>,
 ) -> Result<Response, ApiError> {
     let trace_id = request_trace_id(&req_headers);
     let metric = match query.metric.as_deref() {
@@ -573,7 +633,7 @@ pub struct DailyQuery {
 pub async fn get_history_daily(
     State(state): State<AppState>,
     req_headers: HeaderMap,
-    Query(query): Query<DailyQuery>,
+    ApiQuery(query): ApiQuery<DailyQuery>,
 ) -> Result<Response, ApiError> {
     let trace_id = request_trace_id(&req_headers);
     let days = query.days.unwrap_or(7);
@@ -586,6 +646,7 @@ pub async fn get_history_daily(
         ));
     }
 
+    let digest_hour = state.config.read().await.http.digest_hour;
     let rollups = state.store.query_daily(days).await.map_err(|_| {
         ApiError::new(
             ErrorCode::InternalError,
@@ -599,12 +660,14 @@ pub async fn get_history_daily(
     struct DailyResponse {
         days_requested: usize,
         count: usize,
+        digest_hour_tehran: u8,
         daily: Vec<crate::domain::DailyRollup>,
     }
 
     Ok(Json(DailyResponse {
         days_requested: days,
         count: rollups.len(),
+        digest_hour_tehran: digest_hour,
         daily: rollups,
     })
     .into_response())
@@ -620,7 +683,7 @@ pub struct SamplesQuery {
 pub async fn get_history_samples(
     State(state): State<AppState>,
     req_headers: HeaderMap,
-    Query(query): Query<SamplesQuery>,
+    ApiQuery(query): ApiQuery<SamplesQuery>,
 ) -> Result<Response, ApiError> {
     let trace_id = request_trace_id(&req_headers);
     let limit = query.limit.unwrap_or(100);
@@ -633,11 +696,11 @@ pub async fn get_history_samples(
         ));
     }
     if let Some(ref d) = query.day
-        && (d.len() != 10 || d.as_bytes()[4] != b'-' || d.as_bytes()[7] != b'-')
+        && !is_valid_gregorian_day(d)
     {
         return Err(ApiError::new(
             ErrorCode::InvalidQueryParam,
-            "day must match YYYY-MM-DD format",
+            "day must be a valid Gregorian calendar date matching YYYY-MM-DD",
             "/api/v1/history/samples",
             trace_id,
         ));
@@ -675,7 +738,7 @@ pub async fn get_history_samples(
 // Real-Time SSE Stream
 // ---------------------------------------------------------------------------
 
-/// `GET /api/v1/stream` — Bounded Server-Sent Events feed of live market updates.
+/// `GET /api/v1/stream` — Zero-spawn bounded Server-Sent Events feed of live market updates.
 pub async fn get_stream(
     State(state): State<AppState>,
     req_headers: HeaderMap,
@@ -716,22 +779,16 @@ pub async fn get_stream(
 }
 
 // ---------------------------------------------------------------------------
-// Alerts Endpoints (Authenticated Admin / API Key)
+// Alerts Endpoints (Pre-Authenticated by `admin_auth_middleware`)
 // ---------------------------------------------------------------------------
 
 /// `GET /api/v1/alerts`
 pub async fn list_alerts(
     State(state): State<AppState>,
     req_headers: HeaderMap,
+    Extension(_actor): Extension<AdminActor>,
 ) -> Result<Response, ApiError> {
     let trace_id = request_trace_id(&req_headers);
-    let _actor = require_admin_bearer(
-        &req_headers,
-        state.env.admin_api_key.as_deref(),
-        "/api/v1/alerts",
-        &trace_id,
-    )?;
-
     let alerts = state.store.list_alerts().await.map_err(|_| {
         ApiError::new(
             ErrorCode::InternalError,
@@ -748,20 +805,33 @@ pub async fn list_alerts(
 pub async fn create_alert(
     State(state): State<AppState>,
     req_headers: HeaderMap,
-    Json(req): Json<CreateAlertRequest>,
+    Extension(_actor): Extension<AdminActor>,
+    ApiJson(req): ApiJson<CreateAlertRequest>,
 ) -> Result<Response, ApiError> {
     let trace_id = request_trace_id(&req_headers);
-    let _actor = require_admin_bearer(
-        &req_headers,
-        state.env.admin_api_key.as_deref(),
-        "/api/v1/alerts",
-        &trace_id,
-    )?;
 
     if req.target_toman <= 0 {
         return Err(ApiError::new(
             ErrorCode::InvalidQueryParam,
             "target_toman must be strictly positive",
+            "/api/v1/alerts",
+            trace_id,
+        ));
+    }
+    if !(30..=86_400).contains(&req.cooldown_sec) {
+        return Err(ApiError::new(
+            ErrorCode::InvalidQueryParam,
+            "cooldown_sec must be in range 30..=86400",
+            "/api/v1/alerts",
+            trace_id,
+        ));
+    }
+    if let Some(ref lbl) = req.label
+        && lbl.trim().chars().count() > 64
+    {
+        return Err(ApiError::new(
+            ErrorCode::InvalidQueryParam,
+            "label must not exceed 64 characters",
             "/api/v1/alerts",
             trace_id,
         ));
@@ -802,16 +872,11 @@ pub async fn create_alert(
 pub async fn delete_alert(
     State(state): State<AppState>,
     req_headers: HeaderMap,
-    Path(id): Path<i64>,
+    Extension(_actor): Extension<AdminActor>,
+    ApiPath(id): ApiPath<i64>,
 ) -> Result<Response, ApiError> {
     let trace_id = request_trace_id(&req_headers);
     let instance = format!("/api/v1/alerts/{id}");
-    let _actor = require_admin_bearer(
-        &req_headers,
-        state.env.admin_api_key.as_deref(),
-        &instance,
-        &trace_id,
-    )?;
 
     let deleted = state.store.delete_alert(id).await.map_err(|_| {
         ApiError::new(
@@ -834,24 +899,16 @@ pub async fn delete_alert(
 }
 
 // ---------------------------------------------------------------------------
-// Hyper-Flexible Admin Runtime Configuration Endpoints (Fail-Closed Bearer)
+// Hyper-Flexible Admin Runtime Configuration Endpoints (Pre-Authenticated)
 // ---------------------------------------------------------------------------
 
 /// `GET /api/v1/admin/config`
 pub async fn admin_get_config(
     State(state): State<AppState>,
-    req_headers: HeaderMap,
-) -> Result<Response, ApiError> {
-    let trace_id = request_trace_id(&req_headers);
-    let _actor = require_admin_bearer(
-        &req_headers,
-        state.env.admin_api_key.as_deref(),
-        "/api/v1/admin/config",
-        &trace_id,
-    )?;
-
+    Extension(_actor): Extension<AdminActor>,
+) -> Response {
     let cfg = state.config.read().await.clone();
-    Ok(Json(cfg).into_response())
+    Json(cfg).into_response()
 }
 
 #[derive(Debug, Deserialize)]
@@ -863,18 +920,12 @@ pub struct PatchConfigQuery {
 pub async fn admin_patch_config(
     State(state): State<AppState>,
     req_headers: HeaderMap,
-    Query(query): Query<PatchConfigQuery>,
-    Json(patch): Json<RuntimeConfigPatch>,
+    Extension(AdminActor(actor)): Extension<AdminActor>,
+    ApiQuery(query): ApiQuery<PatchConfigQuery>,
+    ApiJson(patch): ApiJson<RuntimeConfigPatch>,
 ) -> Result<Response, ApiError> {
     let trace_id = request_trace_id(&req_headers);
-    let actor = require_admin_bearer(
-        &req_headers,
-        state.env.admin_api_key.as_deref(),
-        "/api/v1/admin/config",
-        &trace_id,
-    )?;
 
-    // Serialize all config mutations across read -> validate -> SQLite -> publish (`CR-H3`).
     let _write_guard = state.config_write_lock.lock().await;
     let current = state.config.read().await.clone();
     let candidate = current.apply_patch(&patch).map_err(|violations| {
@@ -918,14 +969,9 @@ pub async fn admin_patch_config(
 pub async fn admin_reset_config(
     State(state): State<AppState>,
     req_headers: HeaderMap,
+    Extension(AdminActor(actor)): Extension<AdminActor>,
 ) -> Result<Response, ApiError> {
     let trace_id = request_trace_id(&req_headers);
-    let actor = require_admin_bearer(
-        &req_headers,
-        state.env.admin_api_key.as_deref(),
-        "/api/v1/admin/config/reset",
-        &trace_id,
-    )?;
 
     let _write_guard = state.config_write_lock.lock().await;
     let cur_ver = state.config.read().await.version;
@@ -965,15 +1011,10 @@ pub struct RollbackQuery {
 pub async fn admin_rollback_config(
     State(state): State<AppState>,
     req_headers: HeaderMap,
-    Query(query): Query<RollbackQuery>,
+    Extension(AdminActor(actor)): Extension<AdminActor>,
+    ApiQuery(query): ApiQuery<RollbackQuery>,
 ) -> Result<Response, ApiError> {
     let trace_id = request_trace_id(&req_headers);
-    let actor = require_admin_bearer(
-        &req_headers,
-        state.env.admin_api_key.as_deref(),
-        "/api/v1/admin/config/rollback",
-        &trace_id,
-    )?;
 
     let _write_guard = state.config_write_lock.lock().await;
     let rolled = state
@@ -1011,28 +1052,28 @@ pub struct AuditQuery {
 pub async fn admin_config_audit(
     State(state): State<AppState>,
     req_headers: HeaderMap,
-    Query(query): Query<AuditQuery>,
+    Extension(_actor): Extension<AdminActor>,
+    ApiQuery(query): ApiQuery<AuditQuery>,
 ) -> Result<Response, ApiError> {
     let trace_id = request_trace_id(&req_headers);
-    let _actor = require_admin_bearer(
-        &req_headers,
-        state.env.admin_api_key.as_deref(),
-        "/api/v1/admin/config/audit",
-        &trace_id,
-    )?;
+    let limit = query.limit.unwrap_or(50);
+    if !(1..=200).contains(&limit) {
+        return Err(ApiError::new(
+            ErrorCode::InvalidQueryParam,
+            "limit must be in range 1..=200",
+            "/api/v1/admin/config/audit",
+            trace_id,
+        ));
+    }
 
-    let entries = state
-        .store
-        .list_config_audit(query.limit.unwrap_or(50))
-        .await
-        .map_err(|_| {
-            ApiError::new(
-                ErrorCode::InternalError,
-                "Failed to read audit log.",
-                "/api/v1/admin/config/audit",
-                trace_id,
-            )
-        })?;
+    let entries = state.store.list_config_audit(limit).await.map_err(|_| {
+        ApiError::new(
+            ErrorCode::InternalError,
+            "Failed to read audit log.",
+            "/api/v1/admin/config/audit",
+            trace_id,
+        )
+    })?;
 
     Ok(Json(serde_json::json!({ "count": entries.len(), "entries": entries })).into_response())
 }
@@ -1040,35 +1081,22 @@ pub async fn admin_config_audit(
 /// `GET /api/v1/admin/sources`
 pub async fn admin_list_sources(
     State(state): State<AppState>,
-    req_headers: HeaderMap,
-) -> Result<Response, ApiError> {
-    let trace_id = request_trace_id(&req_headers);
-    let _actor = require_admin_bearer(
-        &req_headers,
-        state.env.admin_api_key.as_deref(),
-        "/api/v1/admin/sources",
-        &trace_id,
-    )?;
-
+    Extension(_actor): Extension<AdminActor>,
+) -> Response {
     let snap = state.snapshot_rx.borrow().clone();
-    Ok(Json(serde_json::json!({ "sources": snap.sources })).into_response())
+    Json(serde_json::json!({ "sources": snap.sources })).into_response()
 }
 
 /// `PATCH /api/v1/admin/sources/{id}`
 pub async fn admin_patch_source(
     State(state): State<AppState>,
     req_headers: HeaderMap,
-    Path(id_raw): Path<String>,
-    Json(patch): Json<SourcePatch>,
+    Extension(AdminActor(actor)): Extension<AdminActor>,
+    ApiPath(id_raw): ApiPath<String>,
+    ApiJson(patch): ApiJson<SourcePatch>,
 ) -> Result<Response, ApiError> {
     let trace_id = request_trace_id(&req_headers);
     let instance = format!("/api/v1/admin/sources/{id_raw}");
-    let actor = require_admin_bearer(
-        &req_headers,
-        state.env.admin_api_key.as_deref(),
-        &instance,
-        &trace_id,
-    )?;
 
     let source_id = SourceId::parse(&id_raw).ok_or_else(|| {
         ApiError::new(
@@ -1125,14 +1153,9 @@ pub async fn admin_patch_source(
 pub async fn admin_trigger_poll(
     State(state): State<AppState>,
     req_headers: HeaderMap,
+    Extension(_actor): Extension<AdminActor>,
 ) -> Result<Response, ApiError> {
     let trace_id = request_trace_id(&req_headers);
-    let _actor = require_admin_bearer(
-        &req_headers,
-        state.env.admin_api_key.as_deref(),
-        "/api/v1/admin/poll",
-        &trace_id,
-    )?;
 
     match state.poller.trigger_manual_poll().await {
         ManualPollResult::Completed {
@@ -1164,22 +1187,14 @@ pub async fn admin_trigger_poll(
 /// `GET /api/v1/admin/raw` — Unfiltered raw quotes currently held across all USDT connectors.
 pub async fn admin_raw_quotes(
     State(state): State<AppState>,
-    req_headers: HeaderMap,
-) -> Result<Response, ApiError> {
-    let trace_id = request_trace_id(&req_headers);
-    let _actor = require_admin_bearer(
-        &req_headers,
-        state.env.admin_api_key.as_deref(),
-        "/api/v1/admin/raw",
-        &trace_id,
-    )?;
-
+    Extension(_actor): Extension<AdminActor>,
+) -> Response {
     let raw = state.poller.raw_quotes().await;
-    Ok(Json(serde_json::json!({ "count": raw.len(), "quotes": raw })).into_response())
+    Json(serde_json::json!({ "count": raw.len(), "quotes": raw })).into_response()
 }
 
 async fn publish_runtime_config(state: &AppState, cfg: RuntimeConfig) {
-    let poller_settings = Arc::new(cfg.to_poller_settings());
+    let poller_settings = std::sync::Arc::new(cfg.to_poller_settings());
     {
         let mut guard = state.config.write().await;
         *guard = cfg;
@@ -1288,9 +1303,20 @@ pub async fn get_openapi_json() -> Response {
     res
 }
 
-/// `GET /docs` — Interactive Scalar `OpenAPI` 3.1 UI.
-pub async fn get_docs_html() -> Html<&'static str> {
-    Html(SCALAR_DOCS_HTML)
+/// `GET /docs` — Interactive Scalar `OpenAPI` 3.1 UI (pinned version + strict CSP).
+pub async fn get_docs_html() -> Response {
+    let mut res = Html(SCALAR_DOCS_HTML).into_response();
+    res.headers_mut().insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(
+            "default-src 'self'; script-src 'self' https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; font-src 'self' https://cdn.jsdelivr.net data:; connect-src 'self'; frame-ancestors 'none'",
+        ),
+    );
+    res.headers_mut().insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    res
 }
 
 /// Fallback handler returning RFC 9457 `404 RESOURCE_NOT_FOUND`.
