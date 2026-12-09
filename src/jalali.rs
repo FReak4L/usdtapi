@@ -103,19 +103,42 @@ pub fn days_from_civil(year: i32, month: u8, day: u8) -> i64 {
     era * 146_097 + (doe as i64) - 719_468
 }
 
+/// Validate a `YYYY-MM-DD` Gregorian calendar date strictly (ASCII digits + real day-in-month).
+pub fn is_valid_gregorian_day(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
+        return false;
+    }
+    let Ok(year) = s[0..4].parse::<i32>() else {
+        return false;
+    };
+    let Ok(month) = s[5..7].parse::<u8>() else {
+        return false;
+    };
+    let Ok(day) = s[8..10].parse::<u8>() else {
+        return false;
+    };
+    if !(1970..=2100).contains(&year) || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return false;
+    }
+    let days = days_from_civil(year, month, day);
+    civil_from_days(days) == (year, month, day)
+}
+
 /// Convert Gregorian `(gy, gm, gd)` to Jalali `(jy, jm, jd)` in O(1) integer math.
 pub fn gregorian_to_jalali(gy: i32, gm: u8, gd: u8) -> (i32, u8, u8) {
     const G_D_M: [i32; 12] = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334];
-    let gy2 = if gm > 2 { gy + 1 } else { gy };
-    let mut days = 355_666 + (365 * gy) + ((gy2 + 3) / 4) - ((gy2 + 99) / 100)
-        + ((gy2 + 399) / 400)
+    let gm_clamped = gm.clamp(1, 12);
+    let gy2 = if gm_clamped > 2 { gy + 1 } else { gy };
+    let mut days = 355_666 + (365 * gy) + (gy2 + 3).div_euclid(4) - (gy2 + 99).div_euclid(100)
+        + (gy2 + 399).div_euclid(400)
         + i32::from(gd)
-        + G_D_M[usize::from(gm.saturating_sub(1).min(11))];
+        + G_D_M[usize::from(gm_clamped - 1)];
 
-    let mut jy = -1595 + 33 * (days / 12_053);
-    days %= 12_053;
-    jy += 4 * (days / 1461);
-    days %= 1461;
+    let mut jy = -1595 + 33 * days.div_euclid(12_053);
+    days = days.rem_euclid(12_053);
+    jy += 4 * days.div_euclid(1461);
+    days = days.rem_euclid(1461);
     if days > 365 {
         jy += (days - 1) / 365;
         days = (days - 1) % 365;
@@ -131,20 +154,21 @@ pub fn gregorian_to_jalali(gy: i32, gm: u8, gd: u8) -> (i32, u8, u8) {
 
 /// Convert Jalali `(jy, jm, jd)` to Gregorian `(gy, gm, gd)` in O(1) integer math.
 pub fn jalali_to_gregorian(jy: i32, jm: u8, jd: u8) -> (i32, u8, u8) {
+    let jm_safe = jm.clamp(1, 12);
     let jy_adj = jy + 1595;
     let mut days = -355_668
         + (365 * jy_adj)
-        + ((jy_adj / 33) * 8)
-        + (((jy_adj % 33) + 3) / 4)
+        + (jy_adj.div_euclid(33) * 8)
+        + ((jy_adj.rem_euclid(33) + 3) / 4)
         + i32::from(jd)
-        + if jm < 7 {
-            i32::from(jm - 1) * 31
+        + if jm_safe < 7 {
+            i32::from(jm_safe - 1) * 31
         } else {
-            i32::from(jm - 7) * 30 + 186
+            i32::from(jm_safe - 7) * 30 + 186
         };
 
-    let mut gy = 400 * (days / 146_097);
-    days %= 146_097;
+    let mut gy = 400 * days.div_euclid(146_097);
+    days = days.rem_euclid(146_097);
     if days > 36_524 {
         days -= 1;
         gy += 100 * (days / 36_524);
@@ -186,6 +210,9 @@ pub fn jalali_to_gregorian(jy: i32, jm: u8, jd: u8) -> (i32, u8, u8) {
 }
 
 /// Convert a Tehran Jalali timestamp (`jy/jm/jd hour:minute`) into Unix UTC seconds.
+///
+/// Validates exact calendar round-trip (rejecting e.g. day 31 in months 7–12 and
+/// Esfand 30 in non-leap years).
 pub fn jalali_tehran_to_unix(jy: i32, jm: u8, jd: u8, hour: u8, minute: u8) -> Option<i64> {
     if !(1300..=1600).contains(&jy)
         || !(1..=12).contains(&jm)
@@ -196,6 +223,9 @@ pub fn jalali_tehran_to_unix(jy: i32, jm: u8, jd: u8, hour: u8, minute: u8) -> O
         return None;
     }
     let (gy, gm, gd) = jalali_to_gregorian(jy, jm, jd);
+    if gregorian_to_jalali(gy, gm, gd) != (jy, jm, jd) {
+        return None;
+    }
     let days = days_from_civil(gy, gm, gd);
     let tehran_secs = days * 86_400 + i64::from(hour) * 3600 + i64::from(minute) * 60;
     Some(tehran_secs - TEHRAN_OFFSET_SECS)
@@ -229,13 +259,11 @@ pub fn parse_jalali_stamp(input: &str) -> Option<i64> {
     if idx < 5 {
         return None;
     }
-    jalali_tehran_to_unix(
-        nums[0],
-        nums[1] as u8,
-        nums[2] as u8,
-        nums[3] as u8,
-        nums[4] as u8,
-    )
+    let jm = u8::try_from(nums[1]).ok()?;
+    let jd = u8::try_from(nums[2]).ok()?;
+    let hour = u8::try_from(nums[3]).ok()?;
+    let minute = u8::try_from(nums[4]).ok()?;
+    jalali_tehran_to_unix(nums[0], jm, jd, hour, minute)
 }
 
 /// Convert Persian (`۰-۹`) and Arabic-Indic (`٠-٩`) digits to ASCII `0-9`.
