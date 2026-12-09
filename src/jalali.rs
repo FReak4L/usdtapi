@@ -6,12 +6,14 @@
 //! - Gregorian civil <-> epoch days: Howard Hinnant's O(1) integer algorithm.
 //! - Gregorian <-> Jalali: Kazimierz Borkowski's exact astronomical cycle algorithm.
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Fixed Iran Standard Time offset in seconds (`+03:30` = `12_600` seconds).
 pub const TEHRAN_OFFSET_SECS: i64 = 3 * 3600 + 30 * 60;
 
 /// Current Unix epoch timestamp in whole seconds.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn now_unix_secs() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

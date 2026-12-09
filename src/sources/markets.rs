@@ -8,8 +8,10 @@
 //!   with strict `BREAK`/stale ticker rejection (`now_ms - closeTime > 15 min` or `quoteVolume <= 0`).
 
 use std::collections::{HashMap, HashSet};
+#[cfg(feature = "server")]
 use std::time::Duration;
 
+#[cfg(feature = "server")]
 use reqwest::Client;
 use serde::Deserialize;
 
@@ -17,11 +19,13 @@ use crate::catalog::{CRYPTO_CATALOG, FIAT_CATALOG, GOLD_CATALOG};
 use crate::config::AssetsRuntimeConfig;
 use crate::domain::{AssetCategory, CryptoAsset, SourceId, TgjuAsset, parse_micro_usd};
 use crate::jalali::to_ascii_digits;
+use crate::sources::SourceError;
+#[cfg(feature = "server")]
 use crate::sources::{
-    ConditionalFetch, HttpTextOutcome, MAX_UPSTREAM_JSON_BYTES, SourceError, fetch_text_with_retry,
+    ConditionalFetch, HttpTextOutcome, MAX_UPSTREAM_JSON_BYTES, fetch_text_with_retry,
 };
 
-const TGJU_AJAX_URL: &str = "https://call.tgju.org/ajax.json";
+pub const TGJU_AJAX_URL: &str = "https://call.tgju.org/ajax.json";
 const BINANCE_VISION_BASE: &str = "https://data-api.binance.vision/api/v3/ticker/24hr";
 
 /// Maximum Binance symbols per request to stay in the low `weight = 2` tier (`<= 20` vs `40` at 21+).
@@ -45,6 +49,7 @@ struct TgjuAjaxItem {
 }
 
 /// Fetch TGJU Gold/Coin/Silver/Bubble + Forex snapshot using conditional `If-None-Match` (`304`).
+#[cfg(feature = "server")]
 pub async fn fetch_tgju_markets(
     client: &Client,
     timeout: Duration,
@@ -330,6 +335,7 @@ pub fn build_binance_chunk_urls(pairs: &[String]) -> Vec<String> {
 }
 
 /// Fetch all enabled Binance Vision crypto pairs in parallel `<= 20`-symbol chunks.
+#[cfg(feature = "server")]
 pub async fn fetch_binance_vision(
     client: &Client,
     timeout: Duration,

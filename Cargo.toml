@@ -10,19 +10,52 @@ readme = "README.md"
 keywords = ["usdt", "iran", "finance", "api", "axum"]
 categories = ["web-programming::http-server", "api-bindings"]
 
+[features]
+default = ["server"]
+server = [
+    "dep:axum",
+    "dep:futures-core",
+    "dep:reqwest",
+    "dep:rusqlite",
+    "dep:tokio",
+    "dep:tower-http",
+    "dep:tracing",
+    "dep:tracing-subscriber",
+]
+
+[[bin]]
+name = "usdtapi"
+path = "src/main.rs"
+required-features = ["server"]
+
+[[test]]
+name = "api_integration"
+path = "tests/api_integration.rs"
+required-features = ["server"]
+
+[[test]]
+name = "openapi_contract"
+path = "tests/openapi_contract.rs"
+required-features = ["server"]
+
+[[test]]
+name = "security_adversarial"
+path = "tests/security_adversarial.rs"
+required-features = ["server"]
+
 [dependencies]
-axum = { version = "0.8.9", default-features = false, features = ["json", "query", "http1", "http2", "tokio", "matched-path"] }
-futures-core = "0.3.34"
-reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "json", "gzip", "http2"] }
-rusqlite = { version = "0.43.0", features = ["bundled"] }
+axum = { version = "0.8.9", default-features = false, features = ["json", "query", "http1", "http2", "tokio", "matched-path"], optional = true }
+futures-core = { version = "0.3.34", optional = true }
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "json", "gzip", "http2"], optional = true }
+rusqlite = { version = "0.43.0", features = ["bundled"], optional = true }
 serde = { version = "1.0.230", features = ["derive", "rc"] }
 serde_json = "1.0.157"
 subtle = "2.6.1"
 thiserror = "2.0.21"
-tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
-tower-http = { version = "0.6.11", features = ["cors", "compression-gzip", "limit", "trace", "catch-panic", "request-id", "timeout", "sensitive-headers"] }
-tracing = "0.1.44"
-tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt", "json"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time"], optional = true }
+tower-http = { version = "0.6.11", features = ["cors", "compression-gzip", "limit", "trace", "catch-panic", "request-id", "timeout", "sensitive-headers"], optional = true }
+tracing = { version = "0.1.44", optional = true }
+tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt", "json"], optional = true }
 
 [dev-dependencies]
 tower = { version = "0.5", default-features = false, features = ["util"] }

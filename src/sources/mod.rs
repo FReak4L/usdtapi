@@ -5,11 +5,14 @@ pub mod iran_direct;
 pub mod markets;
 pub mod tgju_html;
 
+#[cfg(feature = "server")]
 use std::time::Duration;
 
+#[cfg(feature = "server")]
 use reqwest::{Client, Response};
 use thiserror::Error;
 
+#[cfg(feature = "server")]
 use crate::config::AssetsRuntimeConfig;
 use crate::domain::{CryptoAsset, RawExchangeQuote, SourceId, TgjuAsset};
 
@@ -72,6 +75,7 @@ pub enum SourcePayload {
 ///
 /// Disables automatic HTTP redirects (`Policy::none()`) to eliminate redirect-based SSRF,
 /// and honors optional `UPSTREAM_PROXY_URL` exclusively from process environment.
+#[cfg(feature = "server")]
 pub fn build_http_client(upstream_proxy_url: Option<&str>) -> Result<Client, String> {
     let mut builder = Client::builder()
         .user_agent(USER_AGENT)
@@ -98,6 +102,7 @@ pub fn build_http_client(upstream_proxy_url: Option<&str>) -> Result<Client, Str
 
 /// Read an upstream HTTP body with a strict decompressed byte cap, defeating
 /// gzip decompression bombs and OOM `DoS` from malicious or misbehaving upstreams.
+#[cfg(feature = "server")]
 pub async fn read_bounded_text(
     mut res: Response,
     source_id: SourceId,
@@ -144,6 +149,7 @@ pub enum HttpTextOutcome {
 /// - Performs 1 short backoff retry on transient `502`/`503`/`504` responses while
 ///   strictly honoring the total `timeout` budget.
 /// - Enforces [`read_bounded_text`] byte cap to defeat decompression bombs.
+#[cfg(feature = "server")]
 pub async fn fetch_text_with_retry(
     client: &Client,
     source_id: SourceId,
@@ -223,6 +229,7 @@ pub async fn fetch_text_with_retry(
 }
 
 /// Dispatch a fetch for any built-in allowlisted [`SourceId`].
+#[cfg(feature = "server")]
 pub async fn fetch_source(
     client: &Client,
     source_id: SourceId,

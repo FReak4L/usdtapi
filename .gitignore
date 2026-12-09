@@ -1,4 +1,4 @@
-/target
+target/
 **/*.rs.bk
 *.pdb
 *.db
@@ -11,3 +11,7 @@
 .env.*.local
 .DS_Store
 *.log
+.wrangler/
+.dev.vars*
+.vercel/
+.aws-sam/

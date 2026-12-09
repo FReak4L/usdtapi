@@ -17,47 +17,18 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::{Duration, Instant};
 
 use reqwest::Client;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use tokio::sync::{Mutex, broadcast, watch};
 use tracing::{debug, info, warn};
 
 use crate::config::AssetsRuntimeConfig;
+pub use crate::config::SourceSchedule;
 use crate::domain::{
     CircuitState, CryptoAsset, MarketSnapshot, RawExchangeQuote, SourceHealth, SourceId, TgjuAsset,
 };
 use crate::jalali::{format_jalali_tehran, format_rfc3339_utc, now_unix_secs};
 use crate::quality::{QualityMemory, QualityParams, evaluate_usdt_quotes_with_memory};
 use crate::sources::{ConditionalFetch, SourcePayload, fetch_source};
-
-/// Per-source polling parameters controlled at runtime.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct SourceSchedule {
-    pub enabled: bool,
-    pub poll_interval_sec: u64,
-    pub timeout_ms: u64,
-}
-
-impl Default for SourceSchedule {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            poll_interval_sec: 60,
-            timeout_ms: 6_000,
-        }
-    }
-}
-
-impl SourceSchedule {
-    /// Build the default schedule for a built-in [`SourceId`] from `SOURCE_SPECS`.
-    pub const fn default_for(id: SourceId) -> Self {
-        Self {
-            enabled: true,
-            poll_interval_sec: id.default_poll_sec(),
-            timeout_ms: id.default_timeout_ms(),
-        }
-    }
-}
 
 /// Snapshot of runtime poller settings consumed by the background loop.
 #[derive(Debug, Clone, PartialEq)]

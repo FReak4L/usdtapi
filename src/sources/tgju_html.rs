@@ -8,17 +8,21 @@
 //! - Verifies `id="assets1"` lives inside a `<table ...>` opening tag and tracks nested `<table>` depth.
 //! - Matches `full-name` as a whitespace-delimited class token and decodes `&zwnj;` / `&#8204;` with `&amp;` last.
 
+#[cfg(feature = "server")]
 use std::time::Duration;
 
+#[cfg(feature = "server")]
 use reqwest::Client;
 
 use crate::domain::{RawExchangeQuote, SourceId, SourceTier, parse_rial_str_to_toman};
 use crate::jalali::{normalize_exchange_slug, parse_jalali_stamp, to_ascii_digits};
+#[cfg(feature = "server")]
 use crate::sources::{MAX_UPSTREAM_HTML_BYTES, SourceError, read_bounded_text};
 
-const TGJU_USDT_URL: &str = "https://www.tgju.org/crypto/exchanges/local/asset/usdt";
+pub const TGJU_USDT_URL: &str = "https://www.tgju.org/crypto/exchanges/local/asset/usdt";
 
 /// Fetch and parse TGJU's Iranian USDT exchange table with a `2 MiB` bounded read.
+#[cfg(feature = "server")]
 pub async fn fetch_tgju_usdt(
     client: &Client,
     timeout: Duration,

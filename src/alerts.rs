@@ -3,13 +3,21 @@
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+#[cfg(feature = "server")]
+use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+#[cfg(feature = "server")]
 use std::sync::Arc;
+#[cfg(feature = "server")]
 use std::time::Duration;
 
+#[cfg(feature = "server")]
 use reqwest::Client;
+#[cfg(feature = "server")]
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use serde::{Deserialize, Serialize};
+use subtle::ConstantTimeEq;
+#[cfg(feature = "server")]
 use tracing::warn;
 
 use crate::domain::{MarketSnapshot, UsdtStats};
@@ -172,6 +180,7 @@ pub fn snapshot_asset_prices(snap: &MarketSnapshot) -> HashMap<String, i64> {
 /// Defeats parser-differential SSRF (`localhost.`, backslashes `\`, octal/shorthand IPv4
 /// `0177.0.0.1`/`127.1`, IPv4-compatible/NAT64/6to4/Teredo/site-local IPv6, credentials,
 /// and non-443 ports). Connect-time DNS rebinding is separately defeated by [`SsrfSafeDnsResolver`].
+#[cfg(feature = "server")]
 pub fn validate_webhook_url(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > 512 {
@@ -237,9 +246,11 @@ pub fn validate_webhook_url(raw: &str) -> Result<String, String> {
 }
 
 /// Custom `reqwest::dns::Resolve` validating EVERY resolved IP at connect time to defeat DNS rebinding.
+#[cfg(feature = "server")]
 #[derive(Debug, Default)]
 pub struct SsrfSafeDnsResolver;
 
+#[cfg(feature = "server")]
 impl Resolve for SsrfSafeDnsResolver {
     fn resolve(&self, name: Name) -> Resolving {
         let host = name.as_str().to_owned();
@@ -279,6 +290,7 @@ impl Resolve for SsrfSafeDnsResolver {
 /// - `https_only(true)`
 /// - Connect-time [`SsrfSafeDnsResolver`] (defeats DNS rebinding)
 /// - Short `3s` connect / `5s` total timeout, zero proxy leakage (`no_proxy`).
+#[cfg(feature = "server")]
 pub fn build_webhook_client() -> Result<Client, String> {
     Client::builder()
         .user_agent(concat!("usdtapi-webhook/", env!("CARGO_PKG_VERSION")))
@@ -293,6 +305,7 @@ pub fn build_webhook_client() -> Result<Client, String> {
 }
 
 /// Deliver a triggered alert payload via HTTPS POST using the SSRF-hardened webhook client.
+#[cfg(feature = "server")]
 #[derive(Serialize)]
 struct WebhookBody<'a> {
     event: &'a str,
@@ -307,6 +320,7 @@ struct WebhookBody<'a> {
 }
 
 /// Backwards-compatible single-attempt webhook delivery wrapper.
+#[cfg(feature = "server")]
 pub async fn deliver_webhook(client: &Client, alert: &TriggeredAlert) -> bool {
     deliver_webhook_with_retry(client, alert, None, "usdtapi.alert.triggered", 1).await
 }
@@ -316,6 +330,7 @@ pub async fn deliver_webhook(client: &Client, alert: &TriggeredAlert) -> bool {
 /// - Replay-protection headers (`X-UsdtApi-Timestamp`, `X-UsdtApi-Delivery-Id`)
 /// - Up to `max_attempts` (capped `1..=3`) exponential retries (`500ms`, `1500ms`) strictly on `5xx`/network errors
 /// - Re-validation of `webhook_url` & connect-time [`SsrfSafeDnsResolver`] on every attempt.
+#[cfg(feature = "server")]
 pub async fn deliver_webhook_with_retry(
     client: &Client,
     alert: &TriggeredAlert,
@@ -584,6 +599,20 @@ pub fn hmac_sha256_hex(key: &[u8], message: &[u8]) -> String {
     hex
 }
 
+/// Constant-time verification of an RFC 2104 HMAC-SHA256 hex signature using `subtle::ConstantTimeEq`.
+///
+/// Accepts either a raw 64-char hex digest or a `sha256=<hex>` header value.
+pub fn verify_hmac_sha256_hex(key: &[u8], message: &[u8], signature: &str) -> bool {
+    let trimmed = signature.trim();
+    let hex_part = trimmed.strip_prefix("sha256=").unwrap_or(trimmed);
+    if hex_part.len() != 64 {
+        return false;
+    }
+    let normalized = hex_part.to_ascii_lowercase();
+    let expected = hmac_sha256_hex(key, message);
+    bool::from(expected.as_bytes().ct_eq(normalized.as_bytes()))
+}
+
 /// Returns `true` ONLY if `ip` is globally routable (strict allowlist for IPv6 global unicast
 /// `2000::/3` minus all special-purpose/transition/NAT64/6to4/Teredo/doc prefixes).
 pub fn is_globally_routable_ip(ip: IpAddr) -> bool {
@@ -645,6 +674,7 @@ const fn is_public_ipv6(ip: Ipv6Addr) -> bool {
 mod tests {
     use super::*;
 
+    #[cfg(feature = "server")]
     #[test]
     fn ssrf_validator_blocks_all_private_parser_differential_and_ipv6_vectors() {
         let blocked = [
@@ -713,5 +743,16 @@ mod tests {
             ),
             "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
         );
+
+        assert!(verify_hmac_sha256_hex(
+            b"Jefe",
+            b"what do ya want for nothing?",
+            "sha256=5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        ));
+        assert!(!verify_hmac_sha256_hex(
+            b"Jefe",
+            b"what do ya want for nothing?",
+            "sha256=0000000000000000000000000000000000000000000000000000000000000000"
+        ));
     }
 }

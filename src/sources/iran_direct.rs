@@ -16,8 +16,10 @@
 //! 11. **Sarmayex** (`api.sarmayex.com/api/v1/public/currencies`, unix ts + comma strip, poll >= 60s, Tomans)
 
 use std::collections::HashMap;
+#[cfg(feature = "server")]
 use std::time::Duration;
 
+#[cfg(feature = "server")]
 use reqwest::Client;
 use serde::Deserialize;
 
@@ -25,7 +27,9 @@ use crate::domain::{
     RawExchangeQuote, SourceId, SourceTier, parse_rial_str_to_toman, parse_whole_int_str,
 };
 use crate::jalali::parse_rfc3339_utc_to_unix;
-use crate::sources::{HttpTextOutcome, SourceError, fetch_text_with_retry};
+use crate::sources::SourceError;
+#[cfg(feature = "server")]
+use crate::sources::{HttpTextOutcome, fetch_text_with_retry};
 
 /// Output of a Tier-1 direct fetch: USDT/IRT quotes plus optional live `TON/IRT` Toman price
 /// piggybacked from multi-pair responses (`Wallex` `TONTMN`, `Exir` `ton-irt`) at zero extra HTTP cost.
@@ -35,7 +39,41 @@ pub struct Tier1FetchOutput {
     pub ton_toman: Option<i64>,
 }
 
+/// Pure deterministic Tier-1 response parser dispatching on [`SourceId`].
+///
+/// Shared between the server HTTP poller (`fetch_tier1`) and serverless adapters
+/// so all 11 direct Iranian exchange connectors stay strictly identical.
+pub fn parse_tier1_body(
+    source_id: SourceId,
+    body: &str,
+    now_unix: i64,
+) -> Result<Tier1FetchOutput, SourceError> {
+    let (quotes, ton_toman) = match source_id {
+        SourceId::Nobitex => (parse_nobitex_json(body, now_unix)?, None),
+        SourceId::Wallex => (
+            parse_wallex_json(body, now_unix)?,
+            extract_wallex_ton_toman(body),
+        ),
+        SourceId::Bitpin => (parse_bitpin_json(body, now_unix)?, None),
+        SourceId::Ompfinex => (parse_ompfinex_json(body, now_unix)?, None),
+        SourceId::Tabdeal => (parse_tabdeal_json(body, now_unix)?, None),
+        SourceId::Exir => (
+            parse_exir_json(body, now_unix)?,
+            extract_exir_ton_toman(body),
+        ),
+        SourceId::Bit24 => (parse_bit24_json(body, now_unix)?, None),
+        SourceId::Tetherland => (parse_tetherland_json(body, now_unix)?, None),
+        SourceId::Abantether => (parse_abantether_json(body, now_unix)?, None),
+        SourceId::Okex => (parse_okex_json(body, now_unix)?, None),
+        SourceId::Sarmayex => (parse_sarmayex_json(body, now_unix)?, None),
+        _ => return Err(SourceError::Empty { source_id }),
+    };
+
+    Ok(Tier1FetchOutput { quotes, ton_toman })
+}
+
 /// Unified Tier-1 direct exchange fetcher driven by [`SourceId::spec()`].
+#[cfg(feature = "server")]
 pub async fn fetch_tier1(
     client: &Client,
     source_id: SourceId,
@@ -58,28 +96,7 @@ pub async fn fetch_tier1(
         return Err(SourceError::Empty { source_id });
     };
 
-    let (quotes, ton_toman) = match source_id {
-        SourceId::Nobitex => (parse_nobitex_json(&body, now_unix)?, None),
-        SourceId::Wallex => (
-            parse_wallex_json(&body, now_unix)?,
-            extract_wallex_ton_toman(&body),
-        ),
-        SourceId::Bitpin => (parse_bitpin_json(&body, now_unix)?, None),
-        SourceId::Ompfinex => (parse_ompfinex_json(&body, now_unix)?, None),
-        SourceId::Tabdeal => (parse_tabdeal_json(&body, now_unix)?, None),
-        SourceId::Exir => (
-            parse_exir_json(&body, now_unix)?,
-            extract_exir_ton_toman(&body),
-        ),
-        SourceId::Bit24 => (parse_bit24_json(&body, now_unix)?, None),
-        SourceId::Tetherland => (parse_tetherland_json(&body, now_unix)?, None),
-        SourceId::Abantether => (parse_abantether_json(&body, now_unix)?, None),
-        SourceId::Okex => (parse_okex_json(&body, now_unix)?, None),
-        SourceId::Sarmayex => (parse_sarmayex_json(&body, now_unix)?, None),
-        _ => return Err(SourceError::Empty { source_id }),
-    };
-
-    Ok(Tier1FetchOutput { quotes, ton_toman })
+    parse_tier1_body(source_id, &body, now_unix)
 }
 
 /// Piggyback live `TON/IRT` Toman price from Wallex `/v1/markets` (`TONTMN`).
@@ -922,6 +939,41 @@ mod tests {
             assert_eq!(SOURCE_SPECS[id as usize].id, id);
             assert_eq!(SourceId::parse(id.as_str()), Some(id));
         }
+        assert_eq!(
+            SOURCE_SPECS[SourceId::TgjuUsdt as usize].api_url,
+            crate::sources::tgju_html::TGJU_USDT_URL
+        );
+        assert_eq!(
+            SOURCE_SPECS[SourceId::TgjuMarket as usize].api_url,
+            crate::sources::markets::TGJU_AJAX_URL
+        );
+    }
+
+    #[test]
+    fn parse_tier1_body_dispatches_sources_and_rejects_non_tier1() {
+        let nobitex = r#"{"status":"ok","stats":{"usdt-rls":{"isClosed":false,"bestSell":"2976580","bestBuy":"2976100","latest":"2976630"}}}"#;
+        let out = parse_tier1_body(SourceId::Nobitex, nobitex, 1_796_760_000);
+        assert!(out.is_ok());
+        if let Ok(parsed) = out {
+            assert_eq!(parsed.quotes.len(), 1);
+            assert_eq!(parsed.quotes[0].ask_toman, 297_658);
+            assert_eq!(parsed.ton_toman, None);
+        }
+
+        let wallex = r#"{"result":{"symbols":{"USDTTMN":{"stats":{"askPrice":"299066.0","bidPrice":"298922.0","lastPrice":"298922.0"}},"TONTMN":{"stats":{"askPrice":"450000.0"}}}}}"#;
+        let out_w = parse_tier1_body(SourceId::Wallex, wallex, 1_796_760_000);
+        assert!(out_w.is_ok());
+        if let Ok(parsed) = out_w {
+            assert_eq!(parsed.quotes[0].ask_toman, 299_066);
+            assert_eq!(parsed.ton_toman, Some(450_000));
+        }
+
+        assert!(matches!(
+            parse_tier1_body(SourceId::TgjuMarket, "{}", 1_796_760_000),
+            Err(SourceError::Empty {
+                source_id: SourceId::TgjuMarket
+            })
+        ));
     }
 
     #[test]
