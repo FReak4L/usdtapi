@@ -228,18 +228,6 @@ pub async fn fetch_source(
     usdt_median_toman: i64,
 ) -> Result<SourcePayload, SourceError> {
     match source_id {
-        SourceId::Nobitex => iran_direct::fetch_nobitex(client, timeout, now_unix)
-            .await
-            .map(SourcePayload::UsdtQuotes),
-        SourceId::Wallex => iran_direct::fetch_wallex(client, timeout, now_unix)
-            .await
-            .map(SourcePayload::UsdtQuotes),
-        SourceId::Bitpin => iran_direct::fetch_bitpin(client, timeout, now_unix)
-            .await
-            .map(SourcePayload::UsdtQuotes),
-        SourceId::Ompfinex => iran_direct::fetch_ompfinex(client, timeout, now_unix)
-            .await
-            .map(SourcePayload::UsdtQuotes),
         SourceId::TgjuUsdt => tgju_html::fetch_tgju_usdt(client, timeout)
             .await
             .map(SourcePayload::UsdtQuotes),
@@ -251,5 +239,8 @@ pub async fn fetch_source(
                 .await
                 .map(SourcePayload::CryptoAssets)
         }
+        tier1 => iran_direct::fetch_tier1(client, tier1, timeout, now_unix)
+            .await
+            .map(SourcePayload::UsdtQuotes),
     }
 }

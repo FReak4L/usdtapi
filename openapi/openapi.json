@@ -767,7 +767,7 @@
         "security": [{ "AdminBearer": [] }],
         "summary": "Tune a single exchange/source poll interval, timeout, or enabled toggle at runtime",
         "parameters": [
-          { "name": "id", "in": "path", "required": true, "schema": { "type": "string", "enum": ["nobitex", "wallex", "bitpin", "ompfinex", "tgju_usdt", "tgju_market", "binance_vision"] } }
+          { "name": "id", "in": "path", "required": true, "schema": { "type": "string", "enum": ["nobitex", "wallex", "bitpin", "ompfinex", "tabdeal", "exir", "bit24", "tetherland", "abantether", "okex", "sarmayex", "tgju_usdt", "tgju_market", "binance_vision"] } }
         ],
         "requestBody": {
           "required": true,
