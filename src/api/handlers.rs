@@ -950,7 +950,10 @@ pub async fn get_stream(
     };
 
     let max_clients = state.config_rx.borrow().http.max_sse_clients;
-    let snap = state.snapshot_rx.borrow().clone();
+
+    // Subscribe to live broadcast BEFORE reading replay ring & current snapshot so zero
+    // events published during replay can be missed (overlaps are deduplicated in MarketSseStream).
+    let event_rx = state.poller.subscribe_events();
 
     let mut initial_events = Vec::new();
     let last_event_id = req_headers
@@ -962,7 +965,14 @@ pub async fn get_stream(
         initial_events.extend(state.poller.replay_events_since(last_id).await);
     }
 
-    if initial_events.is_empty() {
+    let snap = state.snapshot_rx.borrow().clone();
+    let should_emit_snapshot = match last_event_id {
+        None => true,
+        // Avoid emitting a duplicate snapshot when the client is already at or beyond snap.version
+        // or when replay_events_since already supplied missed updates.
+        Some(last_id) => initial_events.is_empty() && snap.version > last_id,
+    };
+    if should_emit_snapshot {
         initial_events.push(MarketStreamEvent {
             event: "snapshot".to_owned(),
             version: snap.version,
@@ -976,11 +986,12 @@ pub async fn get_stream(
     }
 
     let sse = subscribe_sse(
-        &state.event_tx,
+        event_rx,
         state.shutdown_rx.clone(),
         state.metrics.clone(),
         max_clients,
         initial_events,
+        last_event_id.unwrap_or(0),
         filter,
     )
     .ok_or_else(|| {

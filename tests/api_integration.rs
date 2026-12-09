@@ -691,6 +691,41 @@ async fn sse_stream_terminates_cleanly_on_shutdown_and_decrements_clients() {
 }
 
 #[tokio::test]
+async fn sse_last_event_id_matching_current_snapshot_suppresses_duplicate_snapshot() {
+    use std::time::Duration;
+
+    let (app, _store, _metrics, shutdown_tx, snap_tx) = build_test_app_full(None);
+    let current_version = snap_tx.borrow().version;
+
+    // Client reconnects already holding `current_version` via Last-Event-ID.
+    let res = app
+        .oneshot(
+            Request::get("/api/v1/stream")
+                .header("last-event-id", current_version.to_string())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+
+    let _ = shutdown_tx.send(true);
+    let bytes = tokio::time::timeout(
+        Duration::from_secs(2),
+        axum::body::to_bytes(res.into_body(), 1024 * 1024),
+    )
+    .await
+    .expect("SSE stream did not close on shutdown")
+    .expect("SSE body bytes");
+
+    let text = String::from_utf8(bytes.to_vec()).unwrap();
+    assert!(
+        !text.contains("event: snapshot"),
+        "expected no duplicate snapshot when Last-Event-ID == current snapshot version, got: {text}"
+    );
+}
+
+#[tokio::test]
 async fn domain_scoped_etag_survives_unrelated_domain_updates() {
     let (app, _store, _metrics, _shutdown, snap_tx) = build_test_app_full(None);
 
