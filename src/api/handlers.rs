@@ -1367,22 +1367,25 @@ pub async fn admin_rollback_config(
         .store
         .rollback_config(actor, query.version)
         .await
-        .map_err(|err| {
-            if matches!(err, crate::storage::StorageError::NotFound) {
-                ApiError::new(
-                    ErrorCode::ResourceNotFound,
-                    "No previous configuration version available to roll back to.",
-                    "/api/v1/admin/config/rollback",
-                    trace_id,
-                )
-            } else {
-                ApiError::new(
-                    ErrorCode::InternalError,
-                    "Failed to roll back configuration.",
-                    "/api/v1/admin/config/rollback",
-                    trace_id,
-                )
-            }
+        .map_err(|err| match err {
+            crate::storage::StorageError::NotFound => ApiError::new(
+                ErrorCode::ResourceNotFound,
+                "No previous configuration version available to roll back to.",
+                "/api/v1/admin/config/rollback",
+                trace_id,
+            ),
+            crate::storage::StorageError::InvalidConfig(detail) => ApiError::new(
+                ErrorCode::ConfigOutOfBounds,
+                detail,
+                "/api/v1/admin/config/rollback",
+                trace_id,
+            ),
+            _ => ApiError::new(
+                ErrorCode::InternalError,
+                "Failed to roll back configuration.",
+                "/api/v1/admin/config/rollback",
+                trace_id,
+            ),
         })?;
 
     publish_runtime_config(&state, rolled.clone());

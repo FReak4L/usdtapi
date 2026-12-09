@@ -29,7 +29,7 @@ use usdtapi::storage::Store;
 
 const VALID_ADMIN_KEY: &str = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2";
 
-fn build_sec_app(admin_key: Option<&str>, burst: u32) -> axum::Router {
+fn build_sec_app_with_store(admin_key: Option<&str>, burst: u32) -> (axum::Router, Store) {
     let store = Store::open(":memory:").expect("sqlite");
     let mut runtime_cfg = RuntimeConfig::default();
     runtime_cfg.http.rate_limit_burst = burst;
@@ -62,7 +62,7 @@ fn build_sec_app(admin_key: Option<&str>, burst: u32) -> axum::Router {
             log_format: "text".to_owned(),
             cors_origins: "*".to_owned(),
         }),
-        store,
+        store: store.clone(),
         poller,
         snapshot_rx,
         event_tx,
@@ -75,7 +75,11 @@ fn build_sec_app(admin_key: Option<&str>, burst: u32) -> axum::Router {
         metrics: Arc::new(MetricsRegistry::new()),
     };
 
-    build_router(state)
+    (build_router(state), store)
+}
+
+fn build_sec_app(admin_key: Option<&str>, burst: u32) -> axum::Router {
+    build_sec_app_with_store(admin_key, burst).0
 }
 
 async fn read_json(res: axum::response::Response) -> serde_json::Value {
@@ -389,6 +393,59 @@ async fn config_rollback_supports_explicit_version_query_param() {
     assert_eq!(rb.status(), StatusCode::OK);
     let rb_json = read_json(rb).await;
     assert_eq!(rb_json["sources"]["nobitex"]["poll_interval_sec"], 25);
+}
+
+#[tokio::test]
+async fn config_rollback_to_invalid_historical_version_returns_422_config_out_of_bounds() {
+    let (app, store) = build_sec_app_with_store(Some(VALID_ADMIN_KEY), 30);
+
+    // Seed an invalid historical v2 row directly in SQLite (simulating legacy/out-of-bounds history).
+    let mut bad_cfg = RuntimeConfig {
+        version: 2,
+        ..RuntimeConfig::default()
+    };
+    bad_cfg.quality.dev_tolerance_pct = 999.0;
+    let bad_saved = store
+        .save_config(
+            bad_cfg,
+            "seed_invalid".to_owned(),
+            "test".to_owned(),
+            "{}".to_owned(),
+        )
+        .await
+        .expect("save invalid history");
+
+    // Save a valid v3 on top so v2 is a historical rollback target.
+    let good_cfg = RuntimeConfig {
+        version: bad_saved.version + 1,
+        ..RuntimeConfig::default()
+    };
+    let _ = store
+        .save_config(
+            good_cfg,
+            "patch".to_owned(),
+            "test".to_owned(),
+            "{}".to_owned(),
+        )
+        .await
+        .expect("save valid v3");
+
+    let res = app
+        .oneshot(
+            Request::post(format!(
+                "/api/v1/admin/config/rollback?version={}",
+                bad_saved.version
+            ))
+            .header(header::AUTHORIZATION, format!("Bearer {VALID_ADMIN_KEY}"))
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let body = read_json(res).await;
+    assert_eq!(body["error_code"], "CONFIG_OUT_OF_BOUNDS");
+    assert_eq!(body["retryable"], false);
 }
 
 #[tokio::test]
