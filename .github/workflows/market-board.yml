@@ -20,7 +20,7 @@ jobs:
     timeout-minutes: 5
     steps:
       - name: Checkout repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (node24)
 
       - name: Fetch live market snapshot & render README board
         run: python3 scripts/update-market-board.py
@@ -34,5 +34,6 @@ jobs:
           git config user.name "Freak 4L"
           git config user.email "freakxray@proton.me"
           git add README.md
-          git commit -m "chore(market-board): refresh live 5 fiats, 10 cryptos & 5 equities [skip ci]"
+          git commit -m "chore(market-board): refresh live 5 fiats, 10 cryptos & 5 equities"
+          git pull --rebase origin main
           git push origin HEAD:main
