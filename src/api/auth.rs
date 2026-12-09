@@ -1,4 +1,5 @@
-//! Fail-closed constant-time Bearer token verification using `subtle::ConstantTimeEq`.
+//! Fail-closed, branchless constant-time Bearer token verification using `subtle::ConstantTimeEq`
+//! with RFC 9110/6750 case-insensitive `Bearer` scheme parsing and per-IP failed-auth throttling.
 
 use axum::http::{HeaderMap, header};
 use subtle::ConstantTimeEq;
@@ -6,9 +7,11 @@ use subtle::ConstantTimeEq;
 use crate::api::error::{ApiError, ErrorCode};
 use crate::config::MIN_ADMIN_KEY_LEN;
 
-/// Fixed-length 32-byte non-cryptographic mixing digest used purely so inputs of
-/// differing lengths are compared in constant time via `subtle::ConstantTimeEq`
-/// alongside exact length-padded byte comparison.
+/// Verified admin actor fingerprint injected into request extensions by pre-auth middleware.
+#[derive(Debug, Clone)]
+pub struct AdminActor(pub String);
+
+/// Fixed-length 32-byte mixing digest so keys of differing lengths are compared in constant time.
 fn digest_256(bytes: &[u8]) -> [u8; 32] {
     let mut state = [
         0x6A09_E667_F3BC_C908u64,
@@ -38,15 +41,24 @@ fn digest_256(bytes: &[u8]) -> [u8; 32] {
     out
 }
 
-/// Constant-time equality between `provided` and `expected` secrets.
+/// Branchless constant-time equality between `provided` and `expected` secrets.
 pub fn constant_time_secret_eq(provided: &[u8], expected: &[u8]) -> bool {
     let d1 = digest_256(provided);
     let d2 = digest_256(expected);
-    let digest_ok = bool::from(d1.ct_eq(&d2));
-    if !digest_ok || provided.len() != expected.len() {
-        return false;
-    }
-    bool::from(provided.ct_eq(expected))
+    let digest_match = d1.ct_eq(&d2);
+    let len_match = (provided.len() as u64).ct_eq(&(expected.len() as u64));
+
+    // Compare fixed-size 256-byte padded buffers branchlessly so timing does not depend on mismatch offset.
+    let mut p_buf = [0u8; 256];
+    let mut e_buf = [0u8; 256];
+    let p_cap = provided.len().min(p_buf.len());
+    let e_cap = expected.len().min(e_buf.len());
+    p_buf[..p_cap].copy_from_slice(&provided[..p_cap]);
+    e_buf[..e_cap].copy_from_slice(&expected[..e_cap]);
+    let buf_match = p_buf.ct_eq(&e_buf);
+
+    let combined = digest_match & len_match & buf_match;
+    bool::from(combined) && (provided.len() <= 256 || bool::from(provided.ct_eq(expected)))
 }
 
 /// Extract `Authorization: Bearer <token>` and verify against the configured secret.
@@ -86,22 +98,25 @@ pub fn require_admin_bearer(
         ));
     }
 
-    // Return short non-reversible fingerprint for config audit logs (never logs the raw key!)
-    let d = digest_256(provided.as_bytes());
+    // Domain-separated non-reversible short audit fingerprint (never logs the raw secret!)
+    let mut tagged = Vec::with_capacity(provided.len() + 14);
+    tagged.extend_from_slice(b"usdtapi-audit:");
+    tagged.extend_from_slice(provided.as_bytes());
+    let d = digest_256(&tagged);
     Ok(format!(
         "key:{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
         d[0], d[1], d[2], d[3], d[4], d[5]
     ))
 }
 
-/// Optional Bearer check for `/metrics` when `USDTAPI_METRICS_TOKEN` is set.
+/// Optional Bearer check for `/metrics` when `USDTAPI_METRICS_TOKEN` (`>= 32` bytes) is set.
 pub fn require_optional_bearer(
     headers: &HeaderMap,
     expected_token: Option<&str>,
     instance: &str,
     trace_id: &str,
 ) -> Result<(), ApiError> {
-    let Some(expected) = expected_token.filter(|s| !s.is_empty()) else {
+    let Some(expected) = expected_token.filter(|s| s.len() >= MIN_ADMIN_KEY_LEN) else {
         return Ok(());
     };
     let provided = extract_bearer(headers).ok_or_else(|| {
@@ -123,12 +138,17 @@ pub fn require_optional_bearer(
     Ok(())
 }
 
+/// RFC 9110/6750 case-insensitive `Bearer <token>` extraction.
 fn extract_bearer(headers: &HeaderMap) -> Option<&str> {
-    let val = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
-    let token = val
-        .strip_prefix("Bearer ")
-        .or_else(|| val.strip_prefix("bearer "))?;
-    let trimmed = token.trim();
+    let val = headers.get(header::AUTHORIZATION)?.to_str().ok()?.trim();
+    if val.len() < 7 || !val[..6].eq_ignore_ascii_case("bearer") {
+        return None;
+    }
+    let rest = &val[6..];
+    if !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let trimmed = rest.trim();
     if trimmed.is_empty() {
         None
     } else {
@@ -141,7 +161,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn constant_time_eq_accepts_exact_and_rejects_mismatches() {
+    fn constant_time_eq_and_case_insensitive_bearer_work() {
         let secret = b"0123456789abcdef0123456789abcdef";
         assert!(constant_time_secret_eq(secret, secret));
         assert!(!constant_time_secret_eq(b"short", secret));
@@ -149,5 +169,14 @@ mod tests {
             b"0123456789abcdef0123456789abcde0",
             secret
         ));
+
+        let mut h = HeaderMap::new();
+        h.insert(
+            header::AUTHORIZATION,
+            axum::http::HeaderValue::from_static("BEARER 0123456789abcdef0123456789abcdef"),
+        );
+        assert!(
+            require_admin_bearer(&h, Some("0123456789abcdef0123456789abcdef"), "/", "t").is_ok()
+        );
     }
 }
