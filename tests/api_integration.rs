@@ -12,6 +12,7 @@ use axum::http::{Request, StatusCode, header};
 use tokio::sync::{Mutex, broadcast, watch};
 use tower::ServiceExt;
 
+use usdtapi::alerts::build_webhook_client;
 use usdtapi::api::AppState;
 use usdtapi::api::metrics::MetricsRegistry;
 use usdtapi::api::ratelimit::RateLimiter;
@@ -223,6 +224,7 @@ fn build_test_app_full(
         poller_settings_tx,
         rate_limiter: Arc::new(RateLimiter::new()),
         metrics: Arc::clone(&metrics),
+        webhook_client: build_webhook_client().expect("webhook client"),
     };
 
     (

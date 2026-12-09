@@ -84,7 +84,7 @@ async fn run() -> Result<(), String> {
         snapshot_rx.clone(),
         config_rx.clone(),
         metrics.clone(),
-        webhook_client,
+        webhook_client.clone(),
         env_cfg.webhook_secret.clone(),
         shutdown_rx.clone(),
     ));
@@ -102,6 +102,7 @@ async fn run() -> Result<(), String> {
         poller_settings_tx,
         rate_limiter: Arc::new(RateLimiter::new()),
         metrics,
+        webhook_client,
     };
 
     let router = build_router(state);

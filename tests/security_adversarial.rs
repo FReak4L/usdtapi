@@ -16,6 +16,7 @@ use axum::http::{Request, StatusCode, header};
 use tokio::sync::{Mutex, broadcast, watch};
 use tower::ServiceExt;
 
+use usdtapi::alerts::build_webhook_client;
 use usdtapi::api::AppState;
 use usdtapi::api::metrics::MetricsRegistry;
 use usdtapi::api::ratelimit::RateLimiter;
@@ -29,7 +30,11 @@ use usdtapi::storage::Store;
 
 const VALID_ADMIN_KEY: &str = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2";
 
-fn build_sec_app_with_store(admin_key: Option<&str>, burst: u32) -> (axum::Router, Store) {
+fn build_sec_app_with_metrics_token(
+    admin_key: Option<&str>,
+    metrics_token: Option<&str>,
+    burst: u32,
+) -> (axum::Router, Store) {
     let store = Store::open(":memory:").expect("sqlite");
     let mut runtime_cfg = RuntimeConfig::default();
     runtime_cfg.http.rate_limit_burst = burst;
@@ -55,7 +60,7 @@ fn build_sec_app_with_store(admin_key: Option<&str>, burst: u32) -> (axum::Route
             bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8080),
             db_path: ":memory:".to_owned(),
             admin_api_key: admin_key.map(ToOwned::to_owned),
-            metrics_token: None,
+            metrics_token: metrics_token.map(ToOwned::to_owned),
             webhook_secret: Some("super_secret_hmac_signing_key_32b".to_owned()),
             upstream_proxy_url: None,
             trusted_proxies: vec![IpNet::from(IpAddr::V4(Ipv4Addr::LOCALHOST))],
@@ -73,9 +78,14 @@ fn build_sec_app_with_store(admin_key: Option<&str>, burst: u32) -> (axum::Route
         poller_settings_tx,
         rate_limiter: Arc::new(RateLimiter::new()),
         metrics: Arc::new(MetricsRegistry::new()),
+        webhook_client: build_webhook_client().expect("webhook client"),
     };
 
     (build_router(state), store)
+}
+
+fn build_sec_app_with_store(admin_key: Option<&str>, burst: u32) -> (axum::Router, Store) {
+    build_sec_app_with_metrics_token(admin_key, None, burst)
 }
 
 fn build_sec_app(admin_key: Option<&str>, burst: u32) -> axum::Router {
@@ -534,4 +544,60 @@ async fn multi_asset_alerts_and_test_webhook_endpoint_enforce_auth_and_validatio
     assert_eq!(ok_json["has_webhook"], false);
     assert_eq!(ok_json["delivered"], false);
     assert_eq!(ok_json["signed"], true);
+}
+
+#[tokio::test]
+async fn metrics_enforces_five_failure_auth_lockout_and_short_token_fails_closed() {
+    let valid_metrics_token = "metrics-token-0123456789abcdef0123456789";
+    let (app, _store) =
+        build_sec_app_with_metrics_token(Some(VALID_ADMIN_KEY), Some(valid_metrics_token), 30);
+
+    // 5 bad Bearer attempts on /metrics -> 401 AUTH_MISSING_OR_INVALID
+    for _ in 0..5 {
+        let res = app
+            .clone()
+            .oneshot(
+                Request::get("/metrics")
+                    .header(
+                        header::AUTHORIZATION,
+                        "Bearer wrong-metrics-token-0000000000",
+                    )
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            read_json(res).await["error_code"],
+            "AUTH_MISSING_OR_INVALID"
+        );
+    }
+
+    // 6th attempt -> locked out with 429 RATE_LIMIT_EXCEEDED + Retry-After (even with valid token!)
+    let locked = app
+        .oneshot(
+            Request::get("/metrics")
+                .header(
+                    header::AUTHORIZATION,
+                    format!("Bearer {valid_metrics_token}"),
+                )
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(locked.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(locked.headers().contains_key(header::RETRY_AFTER));
+    assert_eq!(read_json(locked).await["error_code"], "RATE_LIMIT_EXCEEDED");
+
+    // Programmatic short (< 32-byte) metrics token -> fail closed (403), NEVER allow open access.
+    let (short_app, _store2) =
+        build_sec_app_with_metrics_token(Some(VALID_ADMIN_KEY), Some("too-short"), 30);
+    let closed = short_app
+        .oneshot(Request::get("/metrics").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(closed.status(), StatusCode::FORBIDDEN);
+    assert_eq!(read_json(closed).await["error_code"], "ADMIN_API_DISABLED");
 }
