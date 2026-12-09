@@ -1,9 +1,9 @@
-# Configuration Manual (Environment + Hot-Reload Runtime Config)
+# Configuration Manual (Environment + Hot-Reload Runtime Config, `v0.3.0`)
 
 `usdtapi` separates configuration into **two strict security tiers**:
 
-1. **Static Bootstrap ENV (Immutable at Runtime):** Network bind address, secrets, SQLite file path, and optional outbound proxy. Never exposed or editable over HTTP.
-2. **Hot-Reload Runtime Config (Persisted in SQLite + Broadcast via `watch`):** Every operational polling, quality, storage, and HTTP parameter — editable live via `PATCH /api/v1/admin/config` or `PATCH /api/v1/admin/sources/{id}` with **compile-time hard bounds**, `?dry_run=true`, atomic rollback, and an immutable audit log.
+1. **Static Bootstrap ENV (Immutable at Runtime):** Network bind address, secrets, SQLite file path, trusted proxies, and optional outbound proxy. Never exposed or editable over HTTP.
+2. **Hot-Reload Runtime Config (`schema_version = 3`, Persisted in SQLite + Lock-Free `watch<Arc<RuntimeConfig>>`):** Every operational polling, 10-stage validator, asset watchlist, storage, and HTTP parameter — editable live via `PATCH /api/v1/admin/config` or `PATCH /api/v1/admin/sources/{id}` with **compile-time hard bounds**, `?dry_run=true`, atomic rollback (including explicit `?version=N`), and an immutable audit log. Upgrading from `v0.2.0` SQLite databases automatically backfills newly added `v0.3.0` sources and defaults without data loss.
 
 ---
 
@@ -11,10 +11,12 @@
 
 | Variable | Default | Required | Security / Behavior |
 |---|---|---:|---|
-| `USDTAPI_BIND_ADDR` | `127.0.0.1:8080` | No | Defaults to loopback-only; set `0.0.0.0:8080` behind TLS reverse proxy |
+| `USDTAPI_BIND_ADDR` | `127.0.0.1:8080` | No | Defaults to loopback-only; set `0.0.0.0:8080` behind a TLS reverse proxy |
 | `USDTAPI_DB_PATH` | `./data/usdtapi.db` | No | SQLite WAL file path (`:memory:` supported for tests) |
-| `USDTAPI_ADMIN_API_KEY` | *(unset)* | For Admin/Alerts | **Fail-closed:** must be `>= 32` bytes or `/api/v1/admin/*` and `/api/v1/alerts` return `403 ADMIN_API_DISABLED` |
-| `USDTAPI_METRICS_TOKEN` | *(unset)* | No | Optional Bearer token protecting `GET /metrics` |
+| `USDTAPI_ADMIN_API_KEY` | *(unset)* | For Admin/Alerts | **Fail-closed:** must be `>= 32` bytes or `/api/v1/admin/*` and `/api/v1/alerts*` return `403 ADMIN_API_DISABLED` |
+| `USDTAPI_METRICS_TOKEN` | *(unset)* | No | Optional Bearer token (`>= 32` bytes if set) protecting `GET /metrics` |
+| `USDTAPI_WEBHOOK_SECRET` | *(unset)* | No | Optional HMAC-SHA256 signing key (`>= 16` bytes if set) emitting `X-UsdtApi-Signature-256: sha256=<hex>` over `"{ts}.{body}"`; redacted in `Debug` |
+| `USDTAPI_TRUSTED_PROXIES` | `127.0.0.1,::1` | No | Comma-separated proxy IPs permitted to supply `X-Forwarded-For` / `X-Real-IP` |
 | `UPSTREAM_PROXY_URL` | *(unset)* | No | Optional HTTP/SOCKS proxy for upstream connectors ONLY (never settable via API) |
 | `RUST_LOG` | `usdtapi=info,tower_http=info` | No | Standard `tracing_subscriber` EnvFilter |
 | `USDTAPI_LOG_FORMAT` | `text` | No | `text` or `json` structured logs |
@@ -24,33 +26,47 @@
 
 ## 2. Runtime Configuration Keys & Compile-Time Safety Bounds
 
-Every key below can be modified at runtime without restarting `usdtapi`. Out-of-bounds updates are atomically rejected with `HTTP 422 CONFIG_OUT_OF_BOUNDS` and `invalid_params`.
+Every key below can be modified live without restarting `usdtapi`. Out-of-bounds updates are atomically rejected with `HTTP 422 CONFIG_OUT_OF_BOUNDS` and structured `invalid_params`.
 
 ### 2.1 Per-Source Polling Controls (`sources.<id>.*`)
-Allowed built-in `<id>` values: `nobitex`, `wallex`, `bitpin`, `ompfinex`, `tgju_usdt`, `tgju_market`, `binance_vision`.
+Allowed built-in `<id>` values (**14 total**):
+- **Tier-1 Orderbook (6):** `nobitex`, `wallex`, `bitpin`, `ompfinex`, `tabdeal`, `exir`
+- **Tier-1 OTC/Broker (5):** `bit24`, `tetherland`, `abantether`, `okex`, `sarmayex`
+- **Tier-2 & Markets (3):** `tgju_usdt`, `tgju_market`, `binance_vision`
 
 | Key | Default | Hard Bounds (`min..=max`) | Effect |
 |---|---|---|---|
 | `sources.<id>.enabled` | `true` | `bool` | Live enable/disable any exchange or market feed |
-| `sources.<id>.poll_interval_sec` | `30` (Tier-1) / `60` (Binance) / `120` (TGJU) | `15 ..= 3600` | Exact polling cadence per upstream (seconds) |
-| `sources.<id>.timeout_ms` | `6000` | `1500 ..= 30000` | Per-request timeout (milliseconds) |
+| `sources.<id>.poll_interval_sec` | `30` (Tier-1) / `60` (`sarmayex`, `binance_vision`) / `120` (TGJU) | `min_poll_sec ..= 3600` (`15` standard; `30` for `sarmayex`) | Exact polling cadence per upstream (seconds) |
+| `sources.<id>.timeout_ms` | `6000`–`10000` | `1500 ..= 30000` | Per-request timeout (milliseconds) |
 
-### 2.2 Quality Engine Controls (`quality.*`)
+### 2.2 10-Stage Quality & Validator Controls (`quality.*`)
 
 | Key | Default | Hard Bounds (`min..=max`) | Effect |
 |---|---|---|---|
 | `quality.dev_tolerance_pct` | `2.5` | `0.5 ..= 15.0` | Minimum outlier band floor (%) |
 | `quality.mad_multiplier` | `3.5` | `1.5 ..= 10.0` | Adaptive MAD band multiplier $k_{\text{MAD}}$ |
 | `quality.max_band_pct` | `12.0` | `3.0 ..= 25.0` | Upper safety ceiling for adaptive band ($\ge$ `dev_tolerance_pct`) |
-| `quality.max_stale_minutes` | `360` | `5 ..= 4320` | Drop quotes older than this BEFORE median/MAD |
+| `quality.max_stale_minutes` | `360` | `5 ..= 4320` | Drop quotes older than this BEFORE median/MAD (`V2`) |
 | `quality.stale_warn_minutes` | `90` | `1 ..= 1440` | Flag quotes as `delayed` ($\le$ `max_stale_minutes`) |
-| `quality.max_future_skew_minutes` | `15` | `1 ..= 120` | Clamp upstream clocks ahead of server time |
-| `quality.max_spread_pct` | `5.0` | `0.5 ..= 25.0` | Drop `bid` (`BAD_BID_DROPPED`) when ask-bid spread exceeds limit |
-| `quality.min_trusted` | `3` | `1 ..= 30` | Minimum trusted exchanges required for `quorum_ok = true` |
-| `quality.blocklist` | `["پول نو"]` | `<= 200` items, `1..=64` B | Exclude exchanges by Persian/English name or slug |
-| `quality.allowlist` | `[]` | `<= 200` items, `1..=64` B | Force-include specific exchanges across staleness/outlier filters |
+| `quality.max_future_skew_minutes` | `15` | `1 ..= 120` | Clamp upstream clocks ahead of server time (`V2`) |
+| `quality.max_spread_pct` | `5.0` | `0.5 ..= 25.0` | Drop `bid` (`BAD_BID_DROPPED`) when ask-bid spread exceeds limit (`V8`) |
+| `quality.min_trusted` | `3` | `1 ..= 30` | Minimum trusted exchanges required for `quorum_ok = true` (`V9`) |
+| `quality.max_frozen_ticks` | `8` | `3 ..= 60` | Exclude a stuck connector after $N$ identical ticks while peers move (`V5`) |
+| `quality.max_tick_jump_pct` | `8.0` | `2.0 ..= 30.0` | Exclude unilateral single-tick glitch spikes (`V6`) |
+| `quality.arbitrage_fee_bps` | `35` | `0 ..= 500` | Default round-trip exchange fee assumption (bps) for `/usdt/arbitrage` (`V10`) |
+| `quality.blocklist` | `["پول نو"]` | `<= 200` items, `1..=64` B | Exclude exchanges by Persian/English name or slug (`V1`) |
+| `quality.allowlist` | `[]` | `<= 200` items, `1..=64` B | Force-include specific exchanges across staleness/outlier filters (`V1`) |
 
-### 2.3 Storage & HTTP Controls (`storage.*`, `http.*`)
+### 2.3 Dynamic Asset Watchlists (`assets.*`)
+
+| Key | Default | Hard Bounds | Effect |
+|---|---|---|---|
+| `assets.disabled` | `[]` | `<= 128` symbols | Hide built-in crypto/gold/fiat symbols from responses |
+| `assets.custom_crypto` | `[]` | `<= 32` entries | Add extra live Binance Vision USDT pairs dynamically at runtime |
+| `assets.custom_tgju` | `[]` | `<= 32` entries | Add extra live TGJU `ajax.json` keys dynamically at runtime |
+
+### 2.4 Storage & HTTP Controls (`storage.*`, `http.*`)
 
 | Key | Default | Hard Bounds (`min..=max`) | Effect |
 |---|---|---|---|
@@ -73,19 +89,19 @@ Allowed built-in `<id>` values: `nobitex`, `wallex`, `bitpin`, `ompfinex`, `tgju
 ```bash
 export KEY="your-32-plus-byte-admin-secret-key-here"
 
-# 1. Dry-run validate a faster Nobitex poll interval (20s) + tighter MAD cap
+# 1. Dry-run validate faster Tabdeal polling + tighter tick-velocity threshold
 curl -s -X PATCH "http://127.0.0.1:8080/api/v1/admin/config?dry_run=true" \
   -H "Authorization: Bearer $KEY" \
   -H "Content-Type: application/json" \
-  -d '{"sources":{"nobitex":{"poll_interval_sec":20}},"quality":{"max_band_pct":10.0}}'
+  -d '{"sources":{"tabdeal":{"poll_interval_sec":20}},"quality":{"max_tick_jump_pct":6.0}}'
 
 # 2. Tune a single exchange directly
-curl -s -X PATCH "http://127.0.0.1:8080/api/v1/admin/sources/tgju_usdt" \
+curl -s -X PATCH "http://127.0.0.1:8080/api/v1/admin/sources/sarmayex" \
   -H "Authorization: Bearer $KEY" \
   -H "Content-Type: application/json" \
-  -d '{"enabled":true,"poll_interval_sec":180,"timeout_ms":8000}'
+  -d '{"enabled":true,"poll_interval_sec":60,"timeout_ms":8000}'
 
-# 3. Roll back to the previous config version in one request
+# 3. Roll back to the previous config version (or specify ?version=N)
 curl -s -X POST "http://127.0.0.1:8080/api/v1/admin/config/rollback" \
   -H "Authorization: Bearer $KEY"
 
