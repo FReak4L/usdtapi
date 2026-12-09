@@ -94,6 +94,10 @@ struct ExchangeMemoryEntry {
     unchanged_streak: u32,
     peer_median_at_change: i64,
     ewma_trust: f64,
+    trust_initialized: bool,
+    velocity_rejected_quote_ts: Option<i64>,
+    velocity_rejected_until_unix: Option<i64>,
+    velocity_rejected_detail: Option<String>,
 }
 
 impl Default for ExchangeMemoryEntry {
@@ -105,6 +109,10 @@ impl Default for ExchangeMemoryEntry {
             unchanged_streak: 0,
             peer_median_at_change: 0,
             ewma_trust: 85.0,
+            trust_initialized: false,
+            velocity_rejected_quote_ts: None,
+            velocity_rejected_until_unix: None,
+            velocity_rejected_detail: None,
         }
     }
 }
@@ -145,7 +153,14 @@ impl ExchangeMemoryEntry {
     fn update_trust(&mut self, observation: f64) -> f64 {
         // Exponentially weighted moving average (alpha = 0.25) clamped to [0, 100].
         self.ewma_trust = (0.75 * self.ewma_trust + 0.25 * observation).clamp(0.0, 100.0);
+        self.trust_initialized = true;
         round2(self.ewma_trust)
+    }
+
+    fn clear_velocity_rejection(&mut self) {
+        self.velocity_rejected_quote_ts = None;
+        self.velocity_rejected_until_unix = None;
+        self.velocity_rejected_detail = None;
     }
 }
 
@@ -649,45 +664,78 @@ pub fn evaluate_usdt_quotes_with_memory_and_updates(
         let obs_ts = cand.clamped_ts.unwrap_or(now_unix);
         let entry = memory.by_slug.entry(slug.clone()).or_default();
 
-        // Check V6 Tick Velocity ONLY for freshly updated sources BEFORE pushing into history ring.
+        // Check V6 Tick Velocity:
+        // - Freshly updated sources clear prior rejection state and re-evaluate against history.
+        // - Un-polled cached quotes previously rejected by V6 stay excluded across cached ticks
+        //   and recomputes until their source is polled again or the 60s window expires.
         s6_velocity.inspected += 1;
-        if cand.source_updated
-            && !cand.allowlisted
-            && let Some(prev) = entry.latest()
-            && prev.ask_toman > 0
-        {
-            let dt = obs_ts.saturating_sub(prev.ts_unix);
-            if (0..=60).contains(&dt) {
-                let signed_bps = ((cand.ask as f64) / (prev.ask_toman as f64)).ln() * 10_000.0;
-                if signed_bps.abs() > max_velocity_bps {
-                    let same_dir_peers = if signed_bps > 0.0 {
-                        ob_vel_up
-                    } else {
-                        ob_vel_down
-                    };
-                    let peer_confirmed =
-                        ob_vel_eligible >= 2 && same_dir_peers * 2 >= ob_vel_eligible;
-                    if !peer_confirmed {
-                        s6_velocity.rejected += 1;
-                        entry.update_trust(20.0);
-                        excluded.push(ExcludedExchange {
-                            slug: cand.quote.slug,
-                            name: cand.quote.name,
-                            source: cand.quote.source,
-                            raw_ask_toman: cand.ask,
-                            raw_bid_toman: cand.bid,
-                            reason: ExclusionReason::VelocitySpike,
-                            detail: format!(
+        if cand.source_updated {
+            entry.clear_velocity_rejection();
+            if !cand.allowlisted
+                && let Some(prev) = entry.latest()
+                && prev.ask_toman > 0
+            {
+                let dt = obs_ts.saturating_sub(prev.ts_unix);
+                if (0..=60).contains(&dt) {
+                    let signed_bps = ((cand.ask as f64) / (prev.ask_toman as f64)).ln() * 10_000.0;
+                    if signed_bps.abs() > max_velocity_bps {
+                        let same_dir_peers = if signed_bps > 0.0 {
+                            ob_vel_up
+                        } else {
+                            ob_vel_down
+                        };
+                        let peer_confirmed =
+                            ob_vel_eligible >= 2 && same_dir_peers * 2 >= ob_vel_eligible;
+                        if !peer_confirmed {
+                            let detail = format!(
                                 "Unilateral tick jump {signed_bps:+.1} bps in {dt}s exceeds max_velocity_bps={max_velocity_bps:.0}"
-                            ),
-                            stale_minutes: Some(cand.stale_min),
-                            dev_pct: None,
-                            modified_z_score: None,
-                        });
-                        continue;
+                            );
+                            s6_velocity.rejected += 1;
+                            entry.update_trust(20.0);
+                            entry.velocity_rejected_quote_ts = Some(obs_ts);
+                            entry.velocity_rejected_until_unix =
+                                Some(now_unix.max(obs_ts).saturating_add(60));
+                            entry.velocity_rejected_detail = Some(detail.clone());
+                            excluded.push(ExcludedExchange {
+                                slug: cand.quote.slug,
+                                name: cand.quote.name,
+                                source: cand.quote.source,
+                                raw_ask_toman: cand.ask,
+                                raw_bid_toman: cand.bid,
+                                reason: ExclusionReason::VelocitySpike,
+                                detail,
+                                stale_minutes: Some(cand.stale_min),
+                                dev_pct: None,
+                                modified_z_score: None,
+                            });
+                            continue;
+                        }
                     }
                 }
             }
+        } else if !cand.allowlisted
+            && entry.velocity_rejected_quote_ts == Some(obs_ts)
+            && entry
+                .velocity_rejected_until_unix
+                .is_some_and(|until| now_unix <= until)
+        {
+            s6_velocity.rejected += 1;
+            let detail = entry.velocity_rejected_detail.clone().unwrap_or_else(|| {
+                "Cached quote remains quarantined by V6 velocity gate".to_owned()
+            });
+            excluded.push(ExcludedExchange {
+                slug: cand.quote.slug,
+                name: cand.quote.name,
+                source: cand.quote.source,
+                raw_ask_toman: cand.ask,
+                raw_bid_toman: cand.bid,
+                reason: ExclusionReason::VelocitySpike,
+                detail,
+                stale_minutes: Some(cand.stale_min),
+                dev_pct: None,
+                modified_z_score: None,
+            });
+            continue;
         }
         s6_velocity.passed += 1;
 
@@ -991,7 +1039,7 @@ pub fn evaluate_usdt_quotes_with_memory_and_updates(
 
         let trust_score = {
             let mem = memory.by_slug.entry(cand.quote.slug.clone()).or_default();
-            if cand.source_updated || mem.len <= 1 {
+            if cand.source_updated || !mem.trust_initialized {
                 mem.update_trust(obs_score.clamp(0.0, 100.0))
             } else {
                 round2(mem.ewma_trust)
@@ -2380,6 +2428,300 @@ mod tests {
         if let Some(w) = wal {
             assert_eq!(w.bid_toman, None);
             assert!(w.flags.contains(&QuoteFlag::BadBidDropped));
+        }
+    }
+
+    #[test]
+    fn velocity_rejected_cached_quote_stays_excluded_until_repolled_or_window_expires() {
+        let mut memory = QualityMemory::new();
+        let params = QualityParams::default();
+        let t0 = 1_796_760_000i64;
+
+        let q0 = vec![
+            mk_quote(
+                "nobitex",
+                SourceId::Nobitex,
+                SourceTier::Tier1Direct,
+                300_000,
+                299_800,
+                Some(t0),
+            ),
+            mk_quote(
+                "wallex",
+                SourceId::Wallex,
+                SourceTier::Tier1Direct,
+                300_000,
+                299_800,
+                Some(t0),
+            ),
+            mk_quote(
+                "bitpin",
+                SourceId::Bitpin,
+                SourceTier::Tier1Direct,
+                300_000,
+                299_800,
+                Some(t0),
+            ),
+            mk_quote(
+                "exir",
+                SourceId::Exir,
+                SourceTier::Tier1Direct,
+                300_000,
+                299_800,
+                Some(t0),
+            ),
+        ];
+        let _ = evaluate_usdt_quotes_with_memory_and_updates(
+            q0,
+            &params,
+            t0,
+            None,
+            &mut memory,
+            Some(&[
+                SourceId::Nobitex,
+                SourceId::Wallex,
+                SourceId::Bitpin,
+                SourceId::Exir,
+            ]),
+        );
+
+        // At t0 + 20: Exir spikes +3.5% (+344 bps > 300 bps) -> rejected as VelocitySpike.
+        let t1 = t0 + 20;
+        let spiked_exir = mk_quote(
+            "exir",
+            SourceId::Exir,
+            SourceTier::Tier1Direct,
+            310_500,
+            310_000,
+            Some(t1),
+        );
+        let q1 = vec![
+            mk_quote(
+                "nobitex",
+                SourceId::Nobitex,
+                SourceTier::Tier1Direct,
+                300_000,
+                299_800,
+                Some(t1),
+            ),
+            mk_quote(
+                "wallex",
+                SourceId::Wallex,
+                SourceTier::Tier1Direct,
+                300_050,
+                299_850,
+                Some(t1),
+            ),
+            mk_quote(
+                "bitpin",
+                SourceId::Bitpin,
+                SourceTier::Tier1Direct,
+                299_950,
+                299_750,
+                Some(t1),
+            ),
+            spiked_exir.clone(),
+        ];
+        let snap1 = evaluate_usdt_quotes_with_memory_and_updates(
+            q1,
+            &params,
+            t1,
+            Some(300_000),
+            &mut memory,
+            Some(&[
+                SourceId::Nobitex,
+                SourceId::Wallex,
+                SourceId::Bitpin,
+                SourceId::Exir,
+            ]),
+        );
+        assert!(
+            snap1
+                .excluded
+                .iter()
+                .any(|e| e.slug == "exir" && e.reason == ExclusionReason::VelocitySpike)
+        );
+        let trust_after_reject = memory.by_slug.get("exir").map(|e| e.ewma_trust);
+
+        // At t0 + 35: cached recompute (`updated_sources = Some(&[])`) carrying the same spiked quote.
+        // MUST NOT readmit the rejected spike and MUST NOT re-penalize EWMA trust.
+        let t2 = t0 + 35;
+        let q2 = vec![
+            mk_quote(
+                "nobitex",
+                SourceId::Nobitex,
+                SourceTier::Tier1Direct,
+                300_000,
+                299_800,
+                Some(t1),
+            ),
+            mk_quote(
+                "wallex",
+                SourceId::Wallex,
+                SourceTier::Tier1Direct,
+                300_050,
+                299_850,
+                Some(t1),
+            ),
+            mk_quote(
+                "bitpin",
+                SourceId::Bitpin,
+                SourceTier::Tier1Direct,
+                299_950,
+                299_750,
+                Some(t1),
+            ),
+            spiked_exir,
+        ];
+        let snap2 = evaluate_usdt_quotes_with_memory_and_updates(
+            q2,
+            &params,
+            t2,
+            Some(300_000),
+            &mut memory,
+            Some(&[]),
+        );
+        assert!(
+            snap2
+                .excluded
+                .iter()
+                .any(|e| e.slug == "exir" && e.reason == ExclusionReason::VelocitySpike),
+            "cached spiked quote must remain excluded during 60s velocity window"
+        );
+        assert!(!snap2.trusted.iter().any(|t| t.slug == "exir"));
+        assert_eq!(
+            memory.by_slug.get("exir").map(|e| e.ewma_trust),
+            trust_after_reject
+        );
+
+        // Once Exir is freshly polled back at normal price, rejection state clears and it is admitted.
+        let t3 = t0 + 45;
+        let q3 = vec![
+            mk_quote(
+                "nobitex",
+                SourceId::Nobitex,
+                SourceTier::Tier1Direct,
+                300_000,
+                299_800,
+                Some(t3),
+            ),
+            mk_quote(
+                "wallex",
+                SourceId::Wallex,
+                SourceTier::Tier1Direct,
+                300_050,
+                299_850,
+                Some(t3),
+            ),
+            mk_quote(
+                "bitpin",
+                SourceId::Bitpin,
+                SourceTier::Tier1Direct,
+                299_950,
+                299_750,
+                Some(t3),
+            ),
+            mk_quote(
+                "exir",
+                SourceId::Exir,
+                SourceTier::Tier1Direct,
+                300_100,
+                299_900,
+                Some(t3),
+            ),
+        ];
+        let snap3 = evaluate_usdt_quotes_with_memory_and_updates(
+            q3,
+            &params,
+            t3,
+            Some(300_000),
+            &mut memory,
+            Some(&[SourceId::Exir]),
+        );
+        assert!(snap3.trusted.iter().any(|t| t.slug == "exir"));
+    }
+
+    #[test]
+    fn ewma_trust_initializes_once_and_stays_constant_across_cached_ticks() {
+        let mut memory = QualityMemory::new();
+        let params = QualityParams::default();
+        let t0 = 1_796_760_000i64;
+
+        let base_quotes = vec![
+            mk_quote(
+                "nobitex",
+                SourceId::Nobitex,
+                SourceTier::Tier1Direct,
+                300_000,
+                299_800,
+                Some(t0),
+            ),
+            mk_quote(
+                "wallex",
+                SourceId::Wallex,
+                SourceTier::Tier1Direct,
+                300_000,
+                299_800,
+                Some(t0),
+            ),
+            mk_quote(
+                "bitpin",
+                SourceId::Bitpin,
+                SourceTier::Tier1Direct,
+                300_000,
+                299_800,
+                Some(t0),
+            ),
+            mk_quote(
+                "sarmayex",
+                SourceId::Sarmayex,
+                SourceTier::Tier1Direct,
+                300_000,
+                299_500,
+                Some(t0),
+            ),
+        ];
+
+        // First evaluation initializes sarmayex trust once (mem.len == 1).
+        let snap0 = evaluate_usdt_quotes_with_memory_and_updates(
+            base_quotes.clone(),
+            &params,
+            t0,
+            None,
+            &mut memory,
+            Some(&[
+                SourceId::Nobitex,
+                SourceId::Wallex,
+                SourceId::Bitpin,
+                SourceId::Sarmayex,
+            ]),
+        );
+        let initial_trust = snap0
+            .trusted
+            .iter()
+            .find(|t| t.slug == "sarmayex")
+            .map(|t| t.trust_score);
+        assert!(initial_trust.is_some());
+
+        // Subsequent cached ticks (sarmayex NOT in updated_sources, mem.len still 1) MUST NOT drift EWMA.
+        for step in 1..=5i64 {
+            let snap = evaluate_usdt_quotes_with_memory_and_updates(
+                base_quotes.clone(),
+                &params,
+                t0 + step * 15,
+                Some(300_000),
+                &mut memory,
+                Some(&[SourceId::Nobitex, SourceId::Wallex, SourceId::Bitpin]),
+            );
+            let cur_trust = snap
+                .trusted
+                .iter()
+                .find(|t| t.slug == "sarmayex")
+                .map(|t| t.trust_score);
+            assert_eq!(
+                cur_trust, initial_trust,
+                "cached tick {step} must not mutate initialized EWMA trust"
+            );
         }
     }
 }

@@ -339,6 +339,23 @@ pub fn build_binance_chunk_urls(pairs: &[String]) -> Vec<String> {
 pub struct BinanceFetchOutcome {
     pub assets: Vec<CryptoAsset>,
     pub partial_error: Option<String>,
+    /// Canonical uppercase symbols belonging exclusively to chunks that failed to fetch/parse.
+    pub failed_symbols: Vec<String>,
+}
+
+#[cfg(feature = "server")]
+fn symbol_for_binance_pair(pair: &str) -> String {
+    CRYPTO_CATALOG
+        .iter()
+        .find(|c| c.binance_pair == Some(pair))
+        .map_or_else(
+            || {
+                pair.strip_suffix("USDT")
+                    .unwrap_or(pair)
+                    .to_ascii_uppercase()
+            },
+            |c| c.symbol.to_owned(),
+        )
 }
 
 /// Sort crypto assets in deterministic catalog order (`BTC`, `ETH`, `TON`, `BNB`, `SOL`, ... then custom).
@@ -383,6 +400,11 @@ pub async fn fetch_binance_vision(
         }
     }
 
+    let chunk_symbols: Vec<Vec<String>> = pairs
+        .chunks(BINANCE_CHUNK_SIZE)
+        .filter(|chunk| !chunk.is_empty())
+        .map(|chunk| chunk.iter().map(|p| symbol_for_binance_pair(p)).collect())
+        .collect();
     let urls = build_binance_chunk_urls(&pairs);
     if urls.is_empty() {
         return Err(SourceError::Empty {
@@ -391,10 +413,10 @@ pub async fn fetch_binance_vision(
     }
 
     let mut set = tokio::task::JoinSet::new();
-    for url in urls {
+    for (chunk_idx, url) in urls.into_iter().enumerate() {
         let c = client.clone();
         set.spawn(async move {
-            fetch_text_with_retry(
+            let res = fetch_text_with_retry(
                 &c,
                 SourceId::BinanceVision,
                 &url,
@@ -403,31 +425,38 @@ pub async fn fetch_binance_vision(
                 timeout,
                 MAX_UPSTREAM_JSON_BYTES,
             )
-            .await
+            .await;
+            (chunk_idx, res)
         });
     }
 
     let mut all_assets = Vec::with_capacity(pairs.len());
     let mut last_err: Option<SourceError> = None;
     let mut failed_chunks = 0usize;
+    let mut chunk_succeeded = vec![false; chunk_symbols.len()];
     while let Some(joined) = set.join_next().await {
         match joined {
-            Ok(Ok(HttpTextOutcome::Ok { body, .. })) => {
+            Ok((chunk_idx, Ok(HttpTextOutcome::Ok { body, .. }))) => {
                 match parse_binance_vision_json_with_config(
                     &body,
                     usdt_median_toman,
                     Some(now_unix),
                     assets_cfg,
                 ) {
-                    Ok(mut chunk_assets) => all_assets.append(&mut chunk_assets),
+                    Ok(mut chunk_assets) => {
+                        chunk_succeeded[chunk_idx] = true;
+                        all_assets.append(&mut chunk_assets);
+                    }
                     Err(err) => {
                         failed_chunks += 1;
                         last_err = Some(err);
                     }
                 }
             }
-            Ok(Ok(HttpTextOutcome::NotModified)) => {}
-            Ok(Err(err)) => {
+            Ok((chunk_idx, Ok(HttpTextOutcome::NotModified))) => {
+                chunk_succeeded[chunk_idx] = true;
+            }
+            Ok((_chunk_idx, Err(err))) => {
                 failed_chunks += 1;
                 last_err = Some(err);
             }
@@ -447,6 +476,13 @@ pub async fn fetch_binance_vision(
         }));
     }
 
+    let mut failed_symbols = Vec::new();
+    for (idx, &succeeded) in chunk_succeeded.iter().enumerate() {
+        if !succeeded {
+            failed_symbols.extend(chunk_symbols[idx].iter().cloned());
+        }
+    }
+
     // Preserve deterministic catalog order (BTC, ETH, BNB, SOL, ... then custom watchlist).
     sort_crypto_assets(&mut all_assets);
     let partial_error = if failed_chunks > 0 {
@@ -461,6 +497,7 @@ pub async fn fetch_binance_vision(
     Ok(BinanceFetchOutcome {
         assets: all_assets,
         partial_error,
+        failed_symbols,
     })
 }
 

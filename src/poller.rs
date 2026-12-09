@@ -301,6 +301,9 @@ struct PollerInner {
     usdt_version: u64,
     crypto_version: u64,
     tgju_version: u64,
+    /// Monotonic generation incremented on every `recompute_with_current_cache()` to detect
+    /// in-flight upstream polls started before an admin asset/watchlist config patch.
+    asset_config_gen: u64,
     sources: HashMap<SourceId, SourceState>,
     last_good_usdt: Option<Arc<crate::domain::UsdtSnapshot>>,
     last_good_gold: Arc<[TgjuAsset]>,
@@ -386,16 +389,28 @@ impl PollerInner {
         &mut self,
         assets: Vec<CryptoAsset>,
         partial_error: Option<String>,
+        failed_symbols: &[String],
         assets_cfg: &AssetsRuntimeConfig,
         finish_now: i64,
         latency_ms: u64,
     ) -> bool {
         let disabled = Self::disabled_set(assets_cfg);
         if let Some(err_msg) = partial_error {
+            let failed_set: HashSet<String> = failed_symbols
+                .iter()
+                .map(|s| s.trim().to_ascii_uppercase())
+                .filter(|s| !s.is_empty())
+                .collect();
+
+            // Preserve ONLY cached LKG assets whose symbols belonged to a FAILED chunk
+            // (never restore halted/zero-volume tickers dropped by a succeeded chunk).
             let mut merged: Vec<CryptoAsset> = self
                 .last_good_crypto
                 .iter()
-                .filter(|c| !disabled.contains(&c.symbol.to_ascii_uppercase()))
+                .filter(|c| {
+                    let sym = c.symbol.to_ascii_uppercase();
+                    !disabled.contains(&sym) && failed_set.contains(&sym)
+                })
                 .cloned()
                 .collect();
 
@@ -423,7 +438,7 @@ impl PollerInner {
                     backoff_sec = backoff,
                     merged_count = merged.len(),
                     latency_ms,
-                    "binance vision partial chunk failure; preserved LKG crypto entries"
+                    "binance vision partial chunk failure; preserved failed-chunk LKG crypto entries"
                 );
                 st.last_error = Some(err_msg);
             }
@@ -446,6 +461,74 @@ impl PollerInner {
             debug!(source = %SourceId::BinanceVision, latency_ms, "binance vision updated");
             true
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_tgju_fetch(
+        &mut self,
+        gold: Vec<TgjuAsset>,
+        fiat: Vec<TgjuAsset>,
+        etag: Option<String>,
+        captured_asset_gen: u64,
+        current_assets_cfg: &AssetsRuntimeConfig,
+        finish_now: i64,
+        latency_ms: u64,
+    ) -> bool {
+        let config_changed = captured_asset_gen != self.asset_config_gen;
+        let disabled = Self::disabled_set(current_assets_cfg);
+
+        let had_gold = !gold.is_empty();
+        let had_fiat = !fiat.is_empty();
+        let filtered_gold: Vec<TgjuAsset> = if disabled.is_empty() {
+            gold
+        } else {
+            gold.into_iter()
+                .filter(|a| {
+                    !disabled.contains(&a.symbol.to_ascii_uppercase())
+                        && !disabled.contains(&a.key.to_ascii_uppercase())
+                })
+                .collect()
+        };
+        let filtered_fiat: Vec<TgjuAsset> = if disabled.is_empty() {
+            fiat
+        } else {
+            fiat.into_iter()
+                .filter(|a| {
+                    !disabled.contains(&a.symbol.to_ascii_uppercase())
+                        && !disabled.contains(&a.key.to_ascii_uppercase())
+                })
+                .collect()
+        };
+
+        if let Some(st) = self.sources.get_mut(&SourceId::TgjuMarket) {
+            st.breaker.record_success();
+            st.last_success_unix = Some(finish_now);
+            st.last_error = None;
+            st.last_quote_count = filtered_gold.len() + filtered_fiat.len();
+            if config_changed {
+                // Config changed while this poll was in flight: keep ETag cleared so the next
+                // poll fetches fresh data against the updated watchlist/disabled config.
+                st.etag = None;
+            } else if etag.is_some() {
+                st.etag = etag;
+            }
+        }
+        if had_gold {
+            self.last_good_gold = Arc::from(filtered_gold);
+        }
+        if had_fiat {
+            self.last_good_fiat = Arc::from(filtered_fiat);
+        }
+        if config_changed {
+            self.prune_disabled_assets(current_assets_cfg);
+        }
+        debug!(
+            source = %SourceId::TgjuMarket,
+            latency_ms,
+            config_changed,
+            "tgju markets updated"
+        );
+        true
     }
 
     fn recompute_crypto_tomans(&mut self, assets_cfg: &AssetsRuntimeConfig) {
@@ -579,6 +662,7 @@ impl MarketPoller {
                 usdt_version: 0,
                 crypto_version: 0,
                 tgju_version: 0,
+                asset_config_gen: 0,
                 sources,
                 last_good_usdt: None,
                 last_good_gold: Arc::from([]),
@@ -627,12 +711,13 @@ impl MarketPoller {
 
         // Collect due jobs under a brief lock, enforcing per-source `in_flight` exclusivity
         // guarded by synchronous RAII `Drop` release on cancellation/timeout/panic.
-        let (due_jobs, usdt_median) = {
+        let (due_jobs, usdt_median, start_asset_config_gen) = {
             let mut inner = self.inner.lock().await;
             let median = inner
                 .last_good_usdt
                 .as_ref()
                 .map_or(0, |u| u.stats.median_toman);
+            let asset_gen = inner.asset_config_gen;
 
             let mut jobs = Vec::new();
             for id in SourceId::ALL {
@@ -663,7 +748,7 @@ impl MarketPoller {
                 st.last_attempt_unix = now;
                 jobs.push((id, Duration::from_millis(sched.timeout_ms), st.etag.clone()));
             }
-            (jobs, median)
+            (jobs, median, asset_gen)
         };
 
         let polled_count = due_jobs.len();
@@ -704,6 +789,7 @@ impl MarketPoller {
         // Merge outcomes and publish immutable snapshot atomically under `self.inner` lock.
         let ver = {
             let mut inner = self.inner.lock().await;
+            let current_settings = self.settings_rx.borrow().clone();
             let finish_now = now_unix_secs();
 
             let mut updated_usdt_sources = Vec::new();
@@ -738,44 +824,44 @@ impl MarketPoller {
                         updated_usdt_sources.push(id);
                     }
                     Ok(SourcePayload::TgjuMarkets(ConditionalFetch::NotModified)) => {
+                        let config_changed = start_asset_config_gen != inner.asset_config_gen;
                         if let Some(st) = inner.sources.get_mut(&id) {
                             st.breaker.record_success();
                             st.last_success_unix = Some(finish_now);
                             st.last_error = None;
                             st.etag_hits = st.etag_hits.saturating_add(1);
+                            if config_changed {
+                                st.etag = None;
+                            }
                         }
-                        debug!(source = %id, latency_ms, "tgju ajax 304 not modified");
+                        debug!(source = %id, latency_ms, config_changed, "tgju ajax 304 not modified");
                     }
                     Ok(SourcePayload::TgjuMarkets(ConditionalFetch::Modified {
                         data: (gold, fiat),
                         etag,
                     })) => {
-                        if let Some(st) = inner.sources.get_mut(&id) {
-                            st.breaker.record_success();
-                            st.last_success_unix = Some(finish_now);
-                            st.last_error = None;
-                            st.last_quote_count = gold.len() + fiat.len();
-                            if etag.is_some() {
-                                st.etag = etag;
-                            }
+                        if inner.apply_tgju_fetch(
+                            gold,
+                            fiat,
+                            etag,
+                            start_asset_config_gen,
+                            &current_settings.assets,
+                            finish_now,
+                            latency_ms,
+                        ) {
+                            any_tgju_updated = true;
                         }
-                        if !gold.is_empty() {
-                            inner.last_good_gold = Arc::from(gold);
-                        }
-                        if !fiat.is_empty() {
-                            inner.last_good_fiat = Arc::from(fiat);
-                        }
-                        any_tgju_updated = true;
-                        debug!(source = %id, latency_ms, "tgju markets updated");
                     }
                     Ok(SourcePayload::CryptoAssets {
                         assets,
                         partial_error,
+                        failed_symbols,
                     }) => {
                         if inner.apply_crypto_fetch(
                             assets,
                             partial_error,
-                            &settings.assets,
+                            &failed_symbols,
+                            &current_settings.assets,
                             finish_now,
                             latency_ms,
                         ) {
@@ -801,11 +887,12 @@ impl MarketPoller {
             // Re-evaluate USDT ONLY when at least one USDT source actually succeeded (or cold start).
             // Prevents total outages from re-stamping stale cached quotes as fresh.
             if any_usdt_updated || inner.last_good_usdt.is_none() {
-                let combined_quotes = inner.collect_fresh_usdt_quotes(&settings, finish_now);
+                let combined_quotes =
+                    inner.collect_fresh_usdt_quotes(&current_settings, finish_now);
                 let prev_median = inner.last_good_usdt.as_ref().map(|u| u.stats.median_toman);
                 let evaluated = evaluate_usdt_quotes_with_memory_and_updates(
                     combined_quotes,
-                    &settings.quality,
+                    &current_settings.quality,
                     finish_now,
                     prev_median,
                     &mut inner.quality_memory,
@@ -817,7 +904,7 @@ impl MarketPoller {
                 } else {
                     warn!(
                         trusted = evaluated.stats.trusted_count,
-                        min_required = settings.quality.min_trusted,
+                        min_required = current_settings.quality.min_trusted,
                         "quorum not met on latest poll; preserving last-known-good snapshot"
                     );
                 }
@@ -836,12 +923,13 @@ impl MarketPoller {
             let emit_event = any_usdt_updated || any_tgju_updated || any_crypto_updated;
             if emit_event {
                 if any_usdt_updated || any_crypto_updated {
-                    inner.recompute_crypto_tomans(&settings.assets);
+                    inner.recompute_crypto_tomans(&current_settings.assets);
                 }
                 inner.version = inner.version.saturating_add(1);
             }
 
-            let published_ver = self.publish_locked(&mut inner, &settings, finish_now, emit_event);
+            let published_ver =
+                self.publish_locked(&mut inner, &current_settings, finish_now, emit_event);
             in_flight_guard.release_all();
             published_ver
         };
@@ -856,8 +944,9 @@ impl MarketPoller {
         let mut inner = self.inner.lock().await;
         let now = now_unix_secs();
 
-        // Force next TgjuMarket poll to bypass `304 Not Modified` so `assets.disabled`
-        // and `assets.custom_tgju` patches take effect immediately on next fetch.
+        // Advance asset config generation so any in-flight TgjuMarket poll started before
+        // this patch re-filters against current disabled assets and cannot restore stale ETags.
+        inner.asset_config_gen = inner.asset_config_gen.saturating_add(1);
         if let Some(tgju_st) = inner.sources.get_mut(&SourceId::TgjuMarket) {
             tgju_st.etag = None;
         }
@@ -1175,13 +1264,14 @@ mod tests {
                 mk_crypto("DOGE", 0.30, 90_000),
             ]);
 
-            // Chunk 1 (BTC/ETH/SOL) failed; only chunk 2 (DOGE updated, AVAX new) succeeded.
+            // Chunk 1 (BTC/ETH) failed; chunk 2 (SOL halted/omitted, DOGE updated, AVAX new) succeeded.
             let changed = inner.apply_crypto_fetch(
                 vec![
                     mk_crypto("DOGE", 0.35, 105_000),
                     mk_crypto("AVAX", 40.0, 12_000_000),
                 ],
                 Some("1 binance chunk(s) failed: HTTP status 503".to_owned()),
+                &["BTC".to_owned(), "ETH".to_owned()],
                 &assets_cfg,
                 now,
                 120,
@@ -1193,9 +1283,18 @@ mod tests {
                 .iter()
                 .map(|c| c.symbol.as_str())
                 .collect();
-            assert!(symbols.contains(&"BTC"), "BTC LKG entry must be preserved");
-            assert!(symbols.contains(&"ETH"), "ETH LKG entry must be preserved");
-            assert!(symbols.contains(&"SOL"), "SOL LKG entry must be preserved");
+            assert!(
+                symbols.contains(&"BTC"),
+                "BTC from failed chunk must be preserved"
+            );
+            assert!(
+                symbols.contains(&"ETH"),
+                "ETH from failed chunk must be preserved"
+            );
+            assert!(
+                !symbols.contains(&"SOL"),
+                "halted SOL dropped by a succeeded chunk must NOT be restored"
+            );
             assert!(symbols.contains(&"DOGE"));
             assert!(symbols.contains(&"AVAX"));
 
@@ -1294,5 +1393,89 @@ mod tests {
             None,
             "TgjuMarket ETag must be cleared on config recompute"
         );
+    }
+
+    #[tokio::test]
+    async fn stale_inflight_tgju_poll_cannot_reintroduce_disabled_asset_or_restore_etag() {
+        let client_res = crate::sources::build_http_client(None);
+        assert!(client_res.is_ok());
+        let Ok(client) = client_res else {
+            return;
+        };
+
+        let mut settings = PollerSettings::default();
+        let TestPollerHarness {
+            poller,
+            settings_tx,
+            ..
+        } = build_test_poller(client, settings.clone());
+
+        // Capture generation before an admin config patch runs concurrently.
+        let captured_gen = poller.inner.lock().await.asset_config_gen;
+
+        // Admin disables USD and recompute_with_current_cache() bumps asset_config_gen & clears etag.
+        settings.assets.disabled = vec!["USD".to_owned()];
+        let _ = settings_tx.send(Arc::new(settings.clone()));
+        poller.recompute_with_current_cache().await;
+
+        // Now the outdated in-flight TgjuMarket poll completes with USD, EUR, and a stale ETag.
+        let stale_fiat = vec![
+            TgjuAsset {
+                key: "price_dollar_rl".to_owned(),
+                symbol: "USD".to_owned(),
+                name_en: "US Dollar".to_owned(),
+                name_fa: "دلار آمریکا".to_owned(),
+                category: crate::domain::AssetCategory::Fiat,
+                price_toman: Some(300_000),
+                price_micro_toman: Some(300_000_000_000),
+                price_rial: Some(3_000_000),
+                price_usd: None,
+                unit_multiplier: 1,
+                change_val: 0,
+                change_pct: 0.0,
+                updated_time: "19:00".to_owned(),
+            },
+            TgjuAsset {
+                key: "price_eur".to_owned(),
+                symbol: "EUR".to_owned(),
+                name_en: "Euro".to_owned(),
+                name_fa: "یورو".to_owned(),
+                category: crate::domain::AssetCategory::Fiat,
+                price_toman: Some(325_000),
+                price_micro_toman: Some(325_000_000_000),
+                price_rial: Some(3_250_000),
+                price_usd: None,
+                unit_multiplier: 1,
+                change_val: 0,
+                change_pct: 0.0,
+                updated_time: "19:00".to_owned(),
+            },
+        ];
+
+        {
+            let mut inner = poller.inner.lock().await;
+            inner.apply_tgju_fetch(
+                Vec::new(),
+                stale_fiat,
+                Some("\"stale-etag-v1\"".to_owned()),
+                captured_gen,
+                &settings.assets,
+                1_796_760_000,
+                50,
+            );
+            assert!(
+                !inner.last_good_fiat.iter().any(|f| f.symbol == "USD"),
+                "disabled USD must not be reintroduced by stale in-flight TgjuMarket poll"
+            );
+            assert!(inner.last_good_fiat.iter().any(|f| f.symbol == "EUR"));
+            assert_eq!(
+                inner
+                    .sources
+                    .get(&SourceId::TgjuMarket)
+                    .and_then(|s| s.etag.as_deref()),
+                None,
+                "stale in-flight TgjuMarket poll must NOT restore ETag after config change"
+            );
+        }
     }
 }

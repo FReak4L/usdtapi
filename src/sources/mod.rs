@@ -71,6 +71,7 @@ pub enum SourcePayload {
     CryptoAssets {
         assets: Vec<CryptoAsset>,
         partial_error: Option<String>,
+        failed_symbols: Vec<String>,
     },
 }
 
@@ -258,6 +259,7 @@ pub async fn fetch_source(
                 .map(|outcome| SourcePayload::CryptoAssets {
                     assets: outcome.assets,
                     partial_error: outcome.partial_error,
+                    failed_symbols: outcome.failed_symbols,
                 })
         }
         tier1 => iran_direct::fetch_tier1(client, tier1, timeout, now_unix)
