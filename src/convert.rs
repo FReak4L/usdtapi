@@ -61,7 +61,7 @@ pub struct ConversionResult {
     pub result_rounded_toman: Option<i64>,
     pub unit_rate: f64,
     pub usdt_metric: ConversionMetric,
-    pub usdt_reference_toman: i64,
+    pub usdt_reference_toman: Option<i64>,
     pub snapshot_fetched_at_utc: String,
 }
 
@@ -99,10 +99,18 @@ pub fn canonical_asset_code(raw: &str) -> Option<&'static str> {
     }
 }
 
+fn asset_requires_usdt(code: &str) -> bool {
+    matches!(
+        code,
+        "USDT" | "BTC" | "ETH" | "TON" | "SOL" | "DOGE" | "TRX" | "BNB" | "XRP" | "ADA" | "ONS"
+    )
+}
+
 /// Convert `amount` units of `from` into `to` using the current [`MarketSnapshot`].
 ///
-/// Every asset is converted through exact Toman value per unit (`value_in_toman`)
-/// anchored to the requested USDT metric (never a hardcoded fallback).
+/// Pure Iranian/fiat/gold conversions (`IRT <-> IRR`, `EUR <-> IRT`, `GERAM18 <-> USD`)
+/// succeed without requiring USDT. When USDT is required and `metric == BestSell`, returns
+/// `MarketDataUnavailable` if no valid bid exists rather than silently substituting ask median.
 pub fn convert_assets(
     snapshot: &MarketSnapshot,
     amount: f64,
@@ -123,20 +131,28 @@ pub fn convert_assets(
         .usdt
         .as_ref()
         .and_then(|u| pick_usdt_toman(&u.stats, metric))
-        .filter(|&v| v > 0)
-        .ok_or_else(|| ConvertError::MarketDataUnavailable("USDT".to_owned()))?;
+        .filter(|&v| v > 0);
+
+    if (asset_requires_usdt(from) || asset_requires_usdt(to)) && usdt_toman.is_none() {
+        return Err(ConvertError::MarketDataUnavailable("USDT".to_owned()));
+    }
 
     let from_toman = asset_unit_in_toman(snapshot, from, usdt_toman)?;
     let to_toman = asset_unit_in_toman(snapshot, to, usdt_toman)?;
 
     let unit_rate = from_toman / to_toman;
     let raw_result = amount * unit_rate;
+    if !raw_result.is_finite() || !unit_rate.is_finite() {
+        return Err(ConvertError::InvalidAmount);
+    }
     let result = round_smart(raw_result, to);
+    let rounded_unit_rate = round_unit_rate(unit_rate, to);
 
+    // Avoid silent i64::MAX saturation when raw_result exceeds safe exact-integer bounds (2^53).
     let result_rounded_toman = if to == "IRT" {
-        Some(raw_result.round() as i64)
+        safe_f64_to_i64(raw_result.round())
     } else if to == "IRR" {
-        Some((raw_result / 10.0).round() as i64)
+        safe_f64_to_i64((raw_result / 10.0).round())
     } else {
         None
     };
@@ -147,18 +163,26 @@ pub fn convert_assets(
         to: to.to_owned(),
         result,
         result_rounded_toman,
-        unit_rate: round_smart(unit_rate, to),
+        unit_rate: rounded_unit_rate,
         usdt_metric: metric,
         usdt_reference_toman: usdt_toman,
         snapshot_fetched_at_utc: snapshot.fetched_at_utc.clone(),
     })
 }
 
+fn safe_f64_to_i64(v: f64) -> Option<i64> {
+    if v.is_finite() && v.abs() <= 9_007_199_254_740_992.0 {
+        Some(v as i64)
+    } else {
+        None
+    }
+}
+
 fn pick_usdt_toman(stats: &UsdtStats, metric: ConversionMetric) -> Option<i64> {
     match metric {
         ConversionMetric::Median => Some(stats.median_toman),
         ConversionMetric::BestBuy => Some(stats.best_buy_toman),
-        ConversionMetric::BestSell => stats.best_sell_toman.or(Some(stats.median_toman)),
+        ConversionMetric::BestSell => stats.best_sell_toman,
         ConversionMetric::Avg => Some(stats.avg_toman),
     }
 }
@@ -166,13 +190,19 @@ fn pick_usdt_toman(stats: &UsdtStats, metric: ConversionMetric) -> Option<i64> {
 fn asset_unit_in_toman(
     snapshot: &MarketSnapshot,
     code: &str,
-    usdt_toman: i64,
+    usdt_toman: Option<i64>,
 ) -> Result<f64, ConvertError> {
     match code {
         "IRT" => Ok(1.0),
         "IRR" => Ok(0.1),
-        "USDT" => Ok(usdt_toman as f64),
+        "USDT" => {
+            let u =
+                usdt_toman.ok_or_else(|| ConvertError::MarketDataUnavailable("USDT".to_owned()))?;
+            Ok(u as f64)
+        }
         "BTC" | "ETH" | "TON" | "SOL" | "DOGE" | "TRX" | "BNB" | "XRP" | "ADA" => {
+            let u =
+                usdt_toman.ok_or_else(|| ConvertError::MarketDataUnavailable("USDT".to_owned()))?;
             let asset = snapshot
                 .crypto
                 .iter()
@@ -182,9 +212,11 @@ fn asset_unit_in_toman(
                 return Err(ConvertError::MarketDataUnavailable(code.to_owned()));
             }
             let usd = (asset.price_micro_usd as f64) / 1_000_000.0;
-            Ok(usd * (usdt_toman as f64))
+            Ok(usd * (u as f64))
         }
         "ONS" => {
+            let u =
+                usdt_toman.ok_or_else(|| ConvertError::MarketDataUnavailable("USDT".to_owned()))?;
             let asset = snapshot
                 .gold
                 .iter()
@@ -194,7 +226,7 @@ fn asset_unit_in_toman(
                 .price_usd
                 .filter(|&v| v > 0.0)
                 .ok_or_else(|| ConvertError::MarketDataUnavailable(code.to_owned()))?;
-            Ok(usd * (usdt_toman as f64))
+            Ok(usd * (u as f64))
         }
         _ => {
             let found = snapshot
@@ -216,7 +248,25 @@ fn round_smart(val: f64, target_asset: &str) -> f64 {
         "BTC" | "ETH" => 100_000_000.0,
         _ => 1_000_000.0,
     };
-    (val * factor).round() / factor
+    if val.abs() > 0.0 && val.abs() < 1.0 / factor {
+        val
+    } else {
+        (val * factor).round() / factor
+    }
+}
+
+fn round_unit_rate(val: f64, target_asset: &str) -> f64 {
+    let factor = match target_asset {
+        "IRT" | "IRR" => 100.0,
+        "BTC" | "ETH" => 100_000_000.0,
+        _ => 1_000_000.0,
+    };
+    // Preserve full precision for tiny inverse rates (e.g. 1 IRT -> BTC ~ 6.7e-11)
+    if val.abs() > 0.0 && val.abs() < 10.0 / factor {
+        val
+    } else {
+        (val * factor).round() / factor
+    }
 }
 
 #[cfg(test)]
@@ -295,7 +345,7 @@ mod tests {
         assert!(r1.is_ok());
         if let Ok(res) = r1 {
             assert_eq!(res.result_rounded_toman, Some(30_000_000));
-            assert_eq!(res.usdt_reference_toman, 300_000);
+            assert_eq!(res.usdt_reference_toman, Some(300_000));
         }
 
         let r2 = convert_assets(&snap, 100.0, "usdt", "irt", ConversionMetric::BestBuy);
@@ -308,6 +358,26 @@ mod tests {
         assert!(r3.is_ok());
         if let Ok(res) = r3 {
             assert!((res.result - 25_000.0).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn pure_fiat_pair_works_without_usdt_and_tiny_unit_rate_preserved() {
+        let mut snap = sample_snapshot();
+        // Tiny inverse rate IRT -> BTC must NOT underflow to 0.0
+        let inv = convert_assets(&snap, 150_000_000.0, "irt", "btc", ConversionMetric::Median);
+        assert!(inv.is_ok());
+        if let Ok(r) = inv {
+            assert!(r.unit_rate > 0.0);
+        }
+
+        // Removing USDT still permits IRT <-> IRR and GERAM18 <-> IRT
+        snap.usdt = None;
+        let pure = convert_assets(&snap, 1000.0, "irt", "irr", ConversionMetric::Median);
+        assert!(pure.is_ok());
+        if let Ok(r) = pure {
+            assert!((r.result - 10_000.0).abs() < 1e-6);
+            assert_eq!(r.usdt_reference_toman, None);
         }
     }
 
