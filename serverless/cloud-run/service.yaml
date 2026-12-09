@@ -26,7 +26,7 @@ spec:
       containers:
         - name: usdtapi
           # Replace with your Artifact Registry image built from serverless/cloud-run/Dockerfile
-          image: REGION-docker.pkg.dev/PROJECT_ID/usdtapi/usdtapi:0.3.0
+          image: REGION-docker.pkg.dev/PROJECT_ID/usdtapi/usdtapi:0.3.1
           ports:
             - name: http1
               containerPort: 8080

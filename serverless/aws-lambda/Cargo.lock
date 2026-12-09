@@ -1914,7 +1914,7 @@ dependencies = [
 
 [[package]]
 name = "usdtapi"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "axum",
  "futures-core",
@@ -1932,7 +1932,7 @@ dependencies = [
 
 [[package]]
 name = "usdtapi-lambda"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "axum",
  "lambda_http",
