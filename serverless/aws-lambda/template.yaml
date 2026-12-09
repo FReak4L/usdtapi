@@ -1,0 +1,88 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: usdtapi - Ultra-lean Rust Iranian USDT & financial markets REST/SSE API on AWS Lambda (arm64)
+
+Parameters:
+  RefreshIntervalSec:
+    Type: Number
+    Default: 30
+    MinValue: 15
+    MaxValue: 600
+    Description: Lazy on-demand upstream refresh interval in seconds (clamped 15..=600).
+  UpstreamProxyUrl:
+    Type: String
+    Default: ''
+    Description: Optional HTTP/HTTPS/SOCKS5 proxy URL if Iranian exchanges geo-block your AWS region.
+  AdminApiKey:
+    Type: String
+    Default: ''
+    NoEcho: true
+    Description: Optional >=32-byte Bearer token for /api/v1/admin/* and /api/v1/alerts (leave empty for fail-closed 403).
+  EnableWarmer:
+    Type: String
+    Default: 'false'
+    AllowedValues:
+      - 'true'
+      - 'false'
+    Description: Enable an optional 5-minute EventBridge warmer schedule to keep one container warm.
+
+Conditions:
+  UseWarmer: !Equals [!Ref EnableWarmer, 'true']
+
+Resources:
+  UsdtApiFunction:
+    Type: AWS::Serverless::Function
+    Metadata:
+      BuildMethod: rust-cargolambda
+      BuildProperties:
+        Binary: bootstrap
+    Properties:
+      FunctionName: usdtapi-lambda
+      CodeUri: .
+      Handler: bootstrap
+      Runtime: provided.al2023
+      Architectures:
+        - arm64
+      MemorySize: 128
+      Timeout: 30
+      FunctionUrlConfig:
+        AuthType: NONE
+        InvokeMode: RESPONSE_STREAM
+      Environment:
+        Variables:
+          USDTAPI_DB_PATH: /tmp/usdtapi.db
+          USDTAPI_LOG_FORMAT: json
+          USDTAPI_SERVERLESS_REFRESH_SEC: !Ref RefreshIntervalSec
+          UPSTREAM_PROXY_URL: !Ref UpstreamProxyUrl
+          USDTAPI_ADMIN_API_KEY: !Ref AdminApiKey
+          RUST_LOG: usdtapi=info,usdtapi_lambda=info,tower_http=info
+
+  WarmupScheduleRule:
+    Type: AWS::Events::Rule
+    Condition: UseWarmer
+    Properties:
+      Description: Keep one usdtapi-lambda execution environment warm every 5 minutes
+      ScheduleExpression: rate(5 minutes)
+      State: ENABLED
+      Targets:
+        - Id: UsdtApiWarmPing
+          Arn: !GetAtt UsdtApiFunction.Arn
+          Input: >-
+            {"version":"2.0","routeKey":"GET /health/live","rawPath":"/health/live","rawQueryString":"","headers":{},"requestContext":{"http":{"method":"GET","path":"/health/live","protocol":"HTTP/1.1","sourceIp":"127.0.0.1","userAgent":"aws-eventbridge-warmer"}}}
+
+  WarmupSchedulePermission:
+    Type: AWS::Lambda::Permission
+    Condition: UseWarmer
+    Properties:
+      FunctionName: !Ref UsdtApiFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt WarmupScheduleRule.Arn
+
+Outputs:
+  FunctionUrl:
+    Description: Public Lambda Function URL (RESPONSE_STREAM enabled)
+    Value: !GetAtt UsdtApiFunctionUrl.FunctionUrl
+  FunctionArn:
+    Description: Deployed Lambda Function ARN
+    Value: !GetAtt UsdtApiFunction.Arn
