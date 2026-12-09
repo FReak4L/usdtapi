@@ -334,6 +334,23 @@ pub fn build_binance_chunk_urls(pairs: &[String]) -> Vec<String> {
         .collect()
 }
 
+/// Outcome of a chunked Binance Vision fetch, preserving partial-chunk failure visibility.
+#[derive(Debug, Clone)]
+pub struct BinanceFetchOutcome {
+    pub assets: Vec<CryptoAsset>,
+    pub partial_error: Option<String>,
+}
+
+/// Sort crypto assets in deterministic catalog order (`BTC`, `ETH`, `TON`, `BNB`, `SOL`, ... then custom).
+pub fn sort_crypto_assets(assets: &mut [CryptoAsset]) {
+    assets.sort_by_key(|a| {
+        CRYPTO_CATALOG
+            .iter()
+            .position(|c| c.symbol == a.symbol)
+            .unwrap_or(usize::MAX)
+    });
+}
+
 /// Fetch all enabled Binance Vision crypto pairs in parallel `<= 20`-symbol chunks.
 #[cfg(feature = "server")]
 pub async fn fetch_binance_vision(
@@ -342,7 +359,7 @@ pub async fn fetch_binance_vision(
     usdt_median_toman: i64,
     now_unix: i64,
     assets_cfg: &AssetsRuntimeConfig,
-) -> Result<Vec<CryptoAsset>, SourceError> {
+) -> Result<BinanceFetchOutcome, SourceError> {
     let disabled: HashSet<String> = assets_cfg
         .disabled
         .iter()
@@ -392,6 +409,7 @@ pub async fn fetch_binance_vision(
 
     let mut all_assets = Vec::with_capacity(pairs.len());
     let mut last_err: Option<SourceError> = None;
+    let mut failed_chunks = 0usize;
     while let Some(joined) = set.join_next().await {
         match joined {
             Ok(Ok(HttpTextOutcome::Ok { body, .. })) => {
@@ -402,11 +420,24 @@ pub async fn fetch_binance_vision(
                     assets_cfg,
                 ) {
                     Ok(mut chunk_assets) => all_assets.append(&mut chunk_assets),
-                    Err(err) => last_err = Some(err),
+                    Err(err) => {
+                        failed_chunks += 1;
+                        last_err = Some(err);
+                    }
                 }
             }
-            Ok(Err(err)) => last_err = Some(err),
-            _ => {}
+            Ok(Ok(HttpTextOutcome::NotModified)) => {}
+            Ok(Err(err)) => {
+                failed_chunks += 1;
+                last_err = Some(err);
+            }
+            Err(join_err) => {
+                failed_chunks += 1;
+                last_err = Some(SourceError::Transport {
+                    source_id: SourceId::BinanceVision,
+                    message: format!("binance chunk task failed: {join_err}"),
+                });
+            }
         }
     }
 
@@ -417,14 +448,20 @@ pub async fn fetch_binance_vision(
     }
 
     // Preserve deterministic catalog order (BTC, ETH, BNB, SOL, ... then custom watchlist).
-    all_assets.sort_by_key(|a| {
-        CRYPTO_CATALOG
-            .iter()
-            .position(|c| c.symbol == a.symbol)
-            .unwrap_or(usize::MAX)
-    });
+    sort_crypto_assets(&mut all_assets);
+    let partial_error = if failed_chunks > 0 {
+        Some(last_err.map_or_else(
+            || format!("{failed_chunks} binance chunk(s) failed"),
+            |e| format!("{failed_chunks} binance chunk(s) failed: {e}"),
+        ))
+    } else {
+        None
+    };
 
-    Ok(all_assets)
+    Ok(BinanceFetchOutcome {
+        assets: all_assets,
+        partial_error,
+    })
 }
 
 /// Pure deterministic parser for Binance Vision `/api/v3/ticker/24hr`.

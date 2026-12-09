@@ -68,7 +68,10 @@ pub enum SourcePayload {
         ton_toman: Option<i64>,
     },
     TgjuMarkets(ConditionalFetch<(Vec<TgjuAsset>, Vec<TgjuAsset>)>),
-    CryptoAssets(Vec<CryptoAsset>),
+    CryptoAssets {
+        assets: Vec<CryptoAsset>,
+        partial_error: Option<String>,
+    },
 }
 
 /// Build the shared pure-`rustls` `reqwest::Client`.
@@ -252,7 +255,10 @@ pub async fn fetch_source(
         SourceId::BinanceVision => {
             markets::fetch_binance_vision(client, timeout, usdt_median_toman, now_unix, assets_cfg)
                 .await
-                .map(SourcePayload::CryptoAssets)
+                .map(|outcome| SourcePayload::CryptoAssets {
+                    assets: outcome.assets,
+                    partial_error: outcome.partial_error,
+                })
         }
         tier1 => iran_direct::fetch_tier1(client, tier1, timeout, now_unix)
             .await
