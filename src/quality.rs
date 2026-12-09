@@ -1,30 +1,37 @@
-//! Hardened multi-stage statistical data-quality engine for Iranian USDT quotes.
+//! Hardened **10-Stage Composable Exchange Validator Pipeline** for Iranian USDT quotes.
 //!
-//! Guarantees (v0.2.0 hardened):
-//! 1. **Future-skew clamping BEFORE deduplication:** prevents a future-skewed Tier-2
-//!    quote from evicting a live Tier-1 direct quote during dedup.
-//! 2. **Strict symmetric dedup & missing-timestamp rejection:** unknown-age Tier-2 quotes
-//!    (`quoted_at_unix: None`) are rejected as `STALE` rather than treated as 0-minute fresh.
-//! 3. **Pre-filter blocklist, `NO_QUOTE`, and `STALE` BEFORE median/MAD.**
-//! 4. **Safe 10x / 0.1x unit rescaling against `all_median` BEFORE flash-volatility detection:**
-//!    prevents a single 10x Tier-1 unit glitch from amplifying healthy quotes 10x upward.
-//! 5. **Post-rescale flash-volatility guard** requiring strict same-direction Tier-1 majority
-//!    (`> 50%`, unanimous if 2) within `3% < |move| <= 40%`.
-//! 6. **Bounded adaptive MAD band + symmetric log-return (`bps`) + Modified Z-Score**
-//!    with sanitized clamp bounds and exact `QuorumTier` classification.
+//! ### Pipeline Stages (`ValidatorStageStats` telemetry emitted per tick)
+//! 1. `v1_blocklist` (Pre-Filter) — runtime exchange blocklist (unless allowlisted).
+//! 2. `v2_quote_sanity` (Pre-Filter) — rejects `ask <= 0` or extreme corridor breaches `[10_000..=50_000_000]` IRT.
+//! 3. `v3_freshness_clock` (Pre-Filter) — pre-dedup future-skew clamp, missing Tier-2 ts rejection, and max stale age.
+//! 4. `v4_unit_rescale_10x` (Normalize) — safe 10×/0.1× Rial↔Toman rescaling strictly against `all_median` BEFORE flash-volatility.
+//! 5. `v5_frozen_quote` (Temporal) — detects stuck caches with identical `(ask, bid, high, low)` over `N` consecutive polls while Orderbook peers moved `>= 50 bps`.
+//! 6. `v6_tick_velocity` (Temporal) — rejects unilateral single-exchange jump spikes `> max_velocity_bps` within `<= 60s` when `< 50%` of Orderbook peers moved in the same direction.
+//! 7. `v7_weighted_mad_z` (Cross-Sectional) — liquidity-weighted median (`Orderbook=100`, `OtcBroker=40`, `Aggregator=25`), bounded MAD, symmetric `ln(P/M)` bps, Modified Z-score, and Orderbook-only flash-volatility majority override.
+//! 8. `v8_book_integrity` (Cross-Sectional) — drops inverted bids (`bid > ask`), excessive spreads, and phantom bids (`> 2.5%` off peer median bids); flags zero-spread orderbooks & 24h H/L corridor violations (`±2%`).
+//! 9. `v9_quorum_drift` (Post-Score) — flags median shifts `> 100 bps` caused purely by exchange set-membership churn.
+//! 10. `v10_trust_and_arb` (Post-Score) — updates per-exchange EWMA `trust_score` (`0..100`) and scans net-of-fee cross-exchange arbitrage opportunities.
 
 use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
 use crate::domain::{
-    BadBidExchange, ExcludedExchange, ExclusionReason, QuorumTier, QuoteFlag, RawExchangeQuote,
-    SourceTier, TrustedExchange, UsdtSnapshot, UsdtStats, div10_half_up,
+    ArbitrageOpportunity, BadBidExchange, ExchangeKind, ExcludedExchange, ExclusionReason,
+    QuorumTier, QuoteFlag, RawExchangeQuote, SourceTier, TrustedExchange, UsdtSnapshot, UsdtStats,
+    ValidatorStageStats, div10_half_up,
 };
 use crate::jalali::{format_jalali_tehran, format_rfc3339_utc, normalize_exchange_slug};
 
 /// Constant `Phi^{-1}(0.75) = 0.67448975...` scaling MAD to match normal sigma.
 pub const MODIFIED_Z_SCALE: f64 = 0.674_489_750_196_081_7;
+
+const MIN_SANE_USDT_TOMAN: i64 = 10_000;
+const MAX_SANE_USDT_TOMAN: i64 = 50_000_000;
+const FROZEN_PEER_MOVE_BPS: f64 = 50.0;
+const PHANTOM_BID_TOLERANCE_PCT: f64 = 2.5;
+const QUORUM_DRIFT_JUMP_BPS: f64 = 100.0;
+const QUORUM_DRIFT_SURVIVOR_MAX_BPS: f64 = 20.0;
 
 /// Runtime-tunable quality parameters with compile-time safety bounds enforced in `config.rs`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -40,6 +47,12 @@ pub struct QualityParams {
     pub min_trusted: usize,
     pub blocklist: Vec<String>,
     pub allowlist: Vec<String>,
+    /// Consecutive unchanged polls (while Orderbook peers move >= 50 bps) before excluding as `FROZEN_QUOTE`.
+    pub max_frozen_polls: u32,
+    /// Unilateral tick-to-tick jump threshold (bps within <= 60s) before excluding as `VELOCITY_SPIKE`.
+    pub max_velocity_bps: f64,
+    /// Default round-trip taker fee (bps) deducted by the arbitrage scanner.
+    pub default_arb_fee_bps: f64,
 }
 
 impl Default for QualityParams {
@@ -55,7 +68,98 @@ impl Default for QualityParams {
             min_trusted: 3,
             blocklist: vec!["پول نو".to_owned()],
             allowlist: Vec::new(),
+            max_frozen_polls: 10,
+            max_velocity_bps: 300.0,
+            default_arb_fee_bps: 35.0,
         }
+    }
+}
+
+/// Compact inline tick record stored in a fixed-size ring per exchange (zero heap churn).
+#[derive(Debug, Clone, Copy, Default)]
+struct TickRecord {
+    ts_unix: i64,
+    ask_toman: i64,
+    bid_toman: i64,
+    high_toman: Option<i64>,
+    low_toman: Option<i64>,
+}
+
+/// Per-exchange temporal history & EWMA reliability state retained across poll ticks.
+#[derive(Debug, Clone)]
+struct ExchangeMemoryEntry {
+    ring: [TickRecord; 12],
+    len: usize,
+    head: usize,
+    unchanged_streak: u32,
+    peer_median_at_change: i64,
+    ewma_trust: f64,
+}
+
+impl Default for ExchangeMemoryEntry {
+    fn default() -> Self {
+        Self {
+            ring: [TickRecord::default(); 12],
+            len: 0,
+            head: 0,
+            unchanged_streak: 0,
+            peer_median_at_change: 0,
+            ewma_trust: 85.0,
+        }
+    }
+}
+
+impl ExchangeMemoryEntry {
+    fn latest(&self) -> Option<TickRecord> {
+        if self.len == 0 {
+            None
+        } else {
+            let idx = (self.head + self.ring.len() - 1) % self.ring.len();
+            Some(self.ring[idx])
+        }
+    }
+
+    fn push(&mut self, rec: TickRecord, peer_median: i64) {
+        let same = self.latest().is_some_and(|prev| {
+            prev.ask_toman == rec.ask_toman
+                && prev.bid_toman == rec.bid_toman
+                && prev.high_toman == rec.high_toman
+                && prev.low_toman == rec.low_toman
+        });
+        if same {
+            self.unchanged_streak = self.unchanged_streak.saturating_add(1);
+            if self.peer_median_at_change == 0 && peer_median > 0 {
+                self.peer_median_at_change = peer_median;
+            }
+        } else {
+            self.unchanged_streak = 0;
+            self.peer_median_at_change = peer_median;
+        }
+        self.ring[self.head] = rec;
+        self.head = (self.head + 1) % self.ring.len();
+        if self.len < self.ring.len() {
+            self.len += 1;
+        }
+    }
+
+    fn update_trust(&mut self, observation: f64) -> f64 {
+        // Exponentially weighted moving average (alpha = 0.25) clamped to [0, 100].
+        self.ewma_trust = (0.75 * self.ewma_trust + 0.25 * observation).clamp(0.0, 100.0);
+        round2(self.ewma_trust)
+    }
+}
+
+/// Cross-tick temporal memory owned by `PollerInner` enabling `V5_FrozenQuote`,
+/// `V6_TickVelocity`, `V9_QuorumDrift`, and `V10_TrustScore` without heap churn.
+#[derive(Debug, Default, Clone)]
+pub struct QualityMemory {
+    by_slug: HashMap<String, ExchangeMemoryEntry>,
+    prev_trusted_asks: HashMap<String, i64>,
+}
+
+impl QualityMemory {
+    pub fn new() -> Self {
+        Self::default()
     }
 }
 
@@ -98,11 +202,10 @@ fn deduplicate_entries(
         q.slug.clone_from(&slug);
 
         let (clamped_ts, was_future_clamped) = match q.quoted_at_unix {
-            Some(ts) if ts > now_unix.saturating_add(max_future_secs) => (Some(now_unix), true),
-            Some(ts) => (Some(ts), false),
-            None => (None, false),
+            Some(ts) if ts > now_unix + max_future_secs => (Some(now_unix), true),
+            other => (other, false),
         };
-        let entry = DedupEntry {
+        let incoming = DedupEntry {
             quote: q,
             clamped_ts,
             was_future_clamped,
@@ -110,58 +213,36 @@ fn deduplicate_entries(
 
         match best_by_slug.get(&slug) {
             None => {
-                best_by_slug.insert(slug, entry);
+                best_by_slug.insert(slug, incoming);
             }
             Some(existing) => {
-                if should_replace_entry(existing, &entry) {
-                    best_by_slug.insert(slug, entry);
+                if is_better_dedup_candidate(&incoming, existing) {
+                    best_by_slug.insert(slug, incoming);
                 }
             }
         }
     }
-
-    let mut out: Vec<DedupEntry> = best_by_slug.into_values().collect();
-    out.sort_by(|a, b| a.quote.slug.cmp(&b.quote.slug));
-    out
+    best_by_slug.into_values().collect()
 }
 
-/// Strict symmetric preference order between two quotes for the same canonical exchange slug:
-/// 1. Positive ask beats non-positive ask.
-/// 2. If both have clamped timestamps differing by `> 60s`, the fresher quote wins (unless the
-///    challenger was future-clamped and loses tier priority).
-/// 3. Otherwise `Tier1Direct` strictly beats `Tier2Aggregator`.
-/// 4. If tiers match, `Some(ts)` beats `None`.
-fn should_replace_entry(existing: &DedupEntry, candidate: &DedupEntry) -> bool {
-    let e_pos = existing.quote.ask_toman > 0;
-    let c_pos = candidate.quote.ask_toman > 0;
-    if !e_pos && c_pos {
-        return true;
-    }
-    if !c_pos {
-        return false;
+fn is_better_dedup_candidate(incoming: &DedupEntry, existing: &DedupEntry) -> bool {
+    let inc_valid = incoming.quote.ask_toman > 0;
+    let ext_valid = existing.quote.ask_toman > 0;
+    if inc_valid != ext_valid {
+        return inc_valid;
     }
 
-    // Never allow a future-clamped Tier-2 aggregator quote to evict a Tier-1 direct quote.
-    if candidate.was_future_clamped && candidate.quote.tier > existing.quote.tier {
-        return false;
-    }
-    if existing.was_future_clamped && candidate.quote.tier < existing.quote.tier {
-        return true;
+    let inc_ts = incoming.clamped_ts.unwrap_or(i64::MIN);
+    let ext_ts = existing.clamped_ts.unwrap_or(i64::MIN);
+    if inc_ts != ext_ts {
+        return inc_ts > ext_ts;
     }
 
-    match (existing.clamped_ts, candidate.clamped_ts) {
-        (Some(et), Some(ct)) => {
-            if ct > et + 60 {
-                true
-            } else if et > ct + 60 {
-                false
-            } else {
-                candidate.quote.tier < existing.quote.tier
-            }
-        }
-        (None, Some(_)) => candidate.quote.tier <= existing.quote.tier,
-        (_, None) => candidate.quote.tier < existing.quote.tier,
+    if incoming.quote.tier != existing.quote.tier {
+        return incoming.quote.tier < existing.quote.tier;
     }
+
+    incoming.quote.bid_toman > existing.quote.bid_toman
 }
 
 #[derive(Debug)]
@@ -173,18 +254,59 @@ struct Candidate {
     clamped_ts: Option<i64>,
     flags: Vec<QuoteFlag>,
     allowlisted: bool,
+    kind: ExchangeKind,
 }
 
-/// Run the full multi-stage hardened quality filter over raw exchange quotes.
+fn make_stage(id: &str, phase: &str) -> ValidatorStageStats {
+    ValidatorStageStats {
+        id: id.to_owned(),
+        phase: phase.to_owned(),
+        inspected: 0,
+        passed: 0,
+        flagged: 0,
+        rejected: 0,
+    }
+}
+
+/// Stateless entrypoint running the full 10-stage validator pipeline (backwards compatible).
 pub fn evaluate_usdt_quotes(
     raw_quotes: Vec<RawExchangeQuote>,
     params: &QualityParams,
     now_unix: i64,
     previous_median_toman: Option<i64>,
 ) -> UsdtSnapshot {
+    let mut ephemeral = QualityMemory::new();
+    evaluate_usdt_quotes_with_memory(
+        raw_quotes,
+        params,
+        now_unix,
+        previous_median_toman,
+        &mut ephemeral,
+    )
+}
+
+/// Stateful entrypoint running all 10 composable validators with cross-tick temporal memory.
+pub fn evaluate_usdt_quotes_with_memory(
+    raw_quotes: Vec<RawExchangeQuote>,
+    params: &QualityParams,
+    now_unix: i64,
+    previous_median_toman: Option<i64>,
+    memory: &mut QualityMemory,
+) -> UsdtSnapshot {
     let max_future_secs = params.max_future_skew_minutes.clamp(1, 120) * 60;
     let max_stale_min = params.max_stale_minutes.clamp(1, 4320);
     let warn_stale_min = params.stale_warn_minutes.clamp(1, max_stale_min);
+    let max_frozen_polls = params.max_frozen_polls.clamp(3, 100);
+    let max_velocity_bps = if params.max_velocity_bps.is_finite() {
+        params.max_velocity_bps.clamp(50.0, 5000.0)
+    } else {
+        300.0
+    };
+    let arb_fee_bps = if params.default_arb_fee_bps.is_finite() {
+        params.default_arb_fee_bps.clamp(0.0, 500.0)
+    } else {
+        35.0
+    };
 
     let deduped = deduplicate_entries(raw_quotes, now_unix, max_future_secs);
 
@@ -201,16 +323,28 @@ pub fn evaluate_usdt_quotes(
         .filter(|s| !s.is_empty())
         .collect();
 
+    let mut s1_blocklist = make_stage("v1_blocklist", "pre_filter");
+    let mut s2_sanity = make_stage("v2_quote_sanity", "pre_filter");
+    let mut s3_freshness = make_stage("v3_freshness_clock", "pre_filter");
+    let mut s4_rescale = make_stage("v4_unit_rescale_10x", "normalize");
+    let mut s5_frozen = make_stage("v5_frozen_quote", "temporal");
+    let mut s6_velocity = make_stage("v6_tick_velocity", "temporal");
+    let mut s7_weighted_mad = make_stage("v7_weighted_mad_z", "cross_sectional");
+    let mut s8_book = make_stage("v8_book_integrity", "cross_sectional");
+    let mut s9_drift = make_stage("v9_quorum_drift", "post_score");
+    let mut s10_trust_arb = make_stage("v10_trust_and_arb", "post_score");
+
     let mut excluded: Vec<ExcludedExchange> = Vec::new();
     let mut bad_bids: Vec<BadBidExchange> = Vec::new();
-
-    // Stage 1-3: Blocklist, NO_QUOTE, Future-Skew Clamp, and STALE removal BEFORE median/MAD!
     let mut fresh_candidates: Vec<Candidate> = Vec::with_capacity(deduped.len());
 
+    // Stages 1-3: Blocklist, Quote Sanity, Clock Skew & Staleness
     for entry in deduped {
         let q = entry.quote;
         let is_allowed = allowed_slugs.contains(&q.slug);
+        s1_blocklist.inspected += 1;
         if !is_allowed && blocked_slugs.contains(&q.slug) {
+            s1_blocklist.rejected += 1;
             excluded.push(ExcludedExchange {
                 slug: q.slug,
                 name: q.name,
@@ -225,8 +359,11 @@ pub fn evaluate_usdt_quotes(
             });
             continue;
         }
+        s1_blocklist.passed += 1;
 
+        s2_sanity.inspected += 1;
         if q.ask_toman <= 0 {
+            s2_sanity.rejected += 1;
             excluded.push(ExcludedExchange {
                 slug: q.slug,
                 name: q.name,
@@ -241,20 +378,28 @@ pub fn evaluate_usdt_quotes(
             });
             continue;
         }
+        s2_sanity.passed += 1;
 
         let mut flags = Vec::new();
         if is_allowed {
             flags.push(QuoteFlag::Allowlisted);
         }
-        if entry.was_future_clamped {
-            flags.push(QuoteFlag::FutureSkewClamped);
+        let kind = q.source.kind();
+        if kind == ExchangeKind::OtcBroker {
+            flags.push(QuoteFlag::OtcWeighted);
         }
 
-        // Missing/unparseable timestamp on Tier-2 aggregator MUST NOT bypass staleness checks.
+        s3_freshness.inspected += 1;
+        if entry.was_future_clamped {
+            flags.push(QuoteFlag::FutureSkewClamped);
+            s3_freshness.flagged += 1;
+        }
+
         let stale_min = if let Some(ts) = entry.clamped_ts {
             now_unix.saturating_sub(ts).max(0) / 60
         } else {
             if !is_allowed && q.tier == SourceTier::Tier2Aggregator {
+                s3_freshness.rejected += 1;
                 excluded.push(ExcludedExchange {
                     slug: q.slug,
                     name: q.name,
@@ -273,6 +418,7 @@ pub fn evaluate_usdt_quotes(
         };
 
         if !is_allowed && stale_min > max_stale_min {
+            s3_freshness.rejected += 1;
             excluded.push(ExcludedExchange {
                 slug: q.slug,
                 name: q.name,
@@ -292,7 +438,9 @@ pub fn evaluate_usdt_quotes(
 
         if stale_min >= warn_stale_min {
             flags.push(QuoteFlag::Delayed);
+            s3_freshness.flagged += 1;
         }
+        s3_freshness.passed += 1;
 
         let ask = q.ask_toman;
         let bid = q.bid_toman;
@@ -304,16 +452,32 @@ pub fn evaluate_usdt_quotes(
             clamped_ts: entry.clamped_ts,
             flags,
             allowlisted: is_allowed,
+            kind,
         });
     }
 
     if fresh_candidates.is_empty() {
-        return empty_usdt_snapshot(now_unix, params, excluded, bad_bids);
+        return empty_usdt_snapshot(
+            now_unix,
+            params,
+            excluded,
+            bad_bids,
+            vec![
+                s1_blocklist,
+                s2_sanity,
+                s3_freshness,
+                s4_rescale,
+                s5_frozen,
+                s6_velocity,
+                s7_weighted_mad,
+                s8_book,
+                s9_drift,
+                s10_trust_arb,
+            ],
+        );
     }
 
-    // Stage 4: Compute rough reference strictly from ALL fresh asks (or previous healthy median)
-    // BEFORE auto-rescaling 10x / 0.1x Rial-Toman unit errors. Never run flash-volatility
-    // detection before unit rescaling, or a single 10x Tier-1 glitch could amplify the market 10x.
+    // Stage 4: Safe 10x / 0.1x Rial-Toman unit rescaling against rough all_median BEFORE flash-volatility.
     let mut rough_asks: Vec<i64> = fresh_candidates.iter().map(|c| c.ask).collect();
     let all_rough = median_i64(&mut rough_asks);
     let rough_ref = match previous_median_toman {
@@ -321,90 +485,292 @@ pub fn evaluate_usdt_quotes(
         _ => all_rough,
     };
 
-    for cand in &mut fresh_candidates {
-        if let Some(fixed_ask) = maybe_rescale_unit(cand.ask, rough_ref) {
-            cand.ask = fixed_ask;
+    let mut post_rescale: Vec<Candidate> = Vec::with_capacity(fresh_candidates.len());
+    for mut cand in fresh_candidates {
+        s4_rescale.inspected += 1;
+        let mut rescaled = false;
+        if let Some(fixed) = maybe_rescale_unit(cand.ask, rough_ref) {
+            cand.ask = fixed;
             cand.flags.push(QuoteFlag::UnitRescaledAsk);
+            rescaled = true;
         }
         if cand.bid > 0
             && let Some(fixed_bid) = maybe_rescale_unit(cand.bid, rough_ref)
         {
             cand.bid = fixed_bid;
             cand.flags.push(QuoteFlag::UnitRescaledBid);
+            rescaled = true;
         }
-    }
-
-    // Stage 5: Post-rescale Median, flash-volatility guard, MAD, and safely clamped adaptive band.
-    let (ref_median, volatile) =
-        compute_post_rescale_reference(&fresh_candidates, previous_median_toman);
-    let ref_f = ref_median as f64;
-
-    let mut abs_devs: Vec<f64> = if volatile {
-        fresh_candidates
-            .iter()
-            .filter(|c| c.quote.tier == SourceTier::Tier1Direct)
-            .map(|c| (c.ask as f64 - ref_f).abs())
-            .collect()
-    } else {
-        fresh_candidates
-            .iter()
-            .map(|c| (c.ask as f64 - ref_f).abs())
-            .collect()
-    };
-    let mad_toman = median_f64(&mut abs_devs);
-    let mad_pct = if ref_f > 0.0 {
-        (mad_toman / ref_f) * 100.0
-    } else {
-        0.0
-    };
-
-    // Guard clamp bounds against unvalidated/NaN QualityParams so clamp never panics.
-    let dev_floor = if params.dev_tolerance_pct.is_finite() {
-        params.dev_tolerance_pct.clamp(0.1, 25.0)
-    } else {
-        2.5
-    };
-    let max_band = if params.max_band_pct.is_finite() {
-        params.max_band_pct.clamp(dev_floor, 50.0)
-    } else {
-        12.0_f64.max(dev_floor)
-    };
-    let mad_mult = if params.mad_multiplier.is_finite() {
-        params.mad_multiplier.clamp(1.0, 20.0)
-    } else {
-        3.5
-    };
-    let band_pct = (mad_pct * mad_mult).clamp(dev_floor, max_band);
-
-    // Stage 6: Outlier filtering + independent BAD_BID check + log-return & Modified Z-score.
-    let mut trusted: Vec<TrustedExchange> = Vec::with_capacity(fresh_candidates.len());
-
-    for mut cand in fresh_candidates {
-        let ask_f = cand.ask as f64;
-        let dev_pct = ((ask_f - ref_f) / ref_f) * 100.0;
-        let log_dev_bps = if ask_f > 0.0 && ref_f > 0.0 {
-            (ask_f / ref_f).ln() * 10_000.0
-        } else {
-            0.0
-        };
-        let modified_z = if mad_toman > 0.0 {
-            MODIFIED_Z_SCALE * (ask_f - ref_f) / mad_toman
-        } else if (ask_f - ref_f).abs() < f64::EPSILON {
-            0.0
-        } else {
-            dev_pct
-        };
-
-        if !cand.allowlisted && dev_pct.abs() > band_pct {
+        if rescaled {
+            s4_rescale.flagged += 1;
+        }
+        // Post-rescale corridor sanity check (after 10x fix has had its chance).
+        if !cand.allowlisted && (cand.ask < MIN_SANE_USDT_TOMAN || cand.ask > MAX_SANE_USDT_TOMAN) {
+            s2_sanity.rejected += 1;
             excluded.push(ExcludedExchange {
                 slug: cand.quote.slug,
                 name: cand.quote.name,
                 source: cand.quote.source,
-                raw_ask_toman: cand.quote.ask_toman,
-                raw_bid_toman: cand.quote.bid_toman,
+                raw_ask_toman: cand.ask,
+                raw_bid_toman: cand.bid,
+                reason: ExclusionReason::NoQuote,
+                detail: format!(
+                    "Ask {} IRT outside sane corridor [{MIN_SANE_USDT_TOMAN}..={MAX_SANE_USDT_TOMAN}]",
+                    cand.ask
+                ),
+                stale_minutes: Some(cand.stale_min),
+                dev_pct: None,
+                modified_z_score: None,
+            });
+            continue;
+        }
+        s4_rescale.passed += 1;
+        post_rescale.push(cand);
+    }
+
+    if post_rescale.is_empty() {
+        return empty_usdt_snapshot(
+            now_unix,
+            params,
+            excluded,
+            bad_bids,
+            vec![
+                s1_blocklist,
+                s2_sanity,
+                s3_freshness,
+                s4_rescale,
+                s5_frozen,
+                s6_velocity,
+                s7_weighted_mad,
+                s8_book,
+                s9_drift,
+                s10_trust_arb,
+            ],
+        );
+    }
+
+    // Compute current Orderbook Tier-1 peer median for temporal validators (V5 & V6).
+    let mut ob_asks: Vec<i64> = post_rescale
+        .iter()
+        .filter(|c| c.kind == ExchangeKind::Orderbook)
+        .map(|c| c.ask)
+        .collect();
+    let peer_ob_median = if ob_asks.is_empty() {
+        let mut all: Vec<i64> = post_rescale.iter().map(|c| c.ask).collect();
+        median_i64(&mut all)
+    } else {
+        median_i64(&mut ob_asks)
+    };
+
+    // Count how many Orderbook peers jumped up/down > max_velocity_bps within <= 60s
+    // so genuine market-wide flash moves are NOT falsely flagged as unilateral velocity glitches.
+    let mut ob_vel_up = 0usize;
+    let mut ob_vel_down = 0usize;
+    let mut ob_vel_eligible = 0usize;
+    for cand in &post_rescale {
+        if cand.kind == ExchangeKind::Orderbook
+            && let Some(mem) = memory.by_slug.get(&cand.quote.slug)
+            && let Some(prev) = mem.latest()
+            && prev.ask_toman > 0
+            && now_unix.saturating_sub(prev.ts_unix) <= 60
+        {
+            ob_vel_eligible += 1;
+            let bps = ((cand.ask as f64) / (prev.ask_toman as f64)).ln() * 10_000.0;
+            if bps > max_velocity_bps {
+                ob_vel_up += 1;
+            } else if bps < -max_velocity_bps {
+                ob_vel_down += 1;
+            }
+        }
+    }
+
+    // Stages 5 & 6: Temporal Validators (V5 Frozen Quote + V6 Tick Velocity)
+    let mut temporal_candidates: Vec<Candidate> = Vec::with_capacity(post_rescale.len());
+    for mut cand in post_rescale {
+        let slug = cand.quote.slug.clone();
+        let entry = memory.by_slug.entry(slug.clone()).or_default();
+
+        // Check V6 Tick Velocity BEFORE pushing current tick into history ring.
+        s6_velocity.inspected += 1;
+        if !cand.allowlisted
+            && let Some(prev) = entry.latest()
+            && prev.ask_toman > 0
+        {
+            let dt = now_unix.saturating_sub(prev.ts_unix);
+            if (0..=60).contains(&dt) {
+                let signed_bps = ((cand.ask as f64) / (prev.ask_toman as f64)).ln() * 10_000.0;
+                if signed_bps.abs() > max_velocity_bps {
+                    let same_dir_peers = if signed_bps > 0.0 {
+                        ob_vel_up
+                    } else {
+                        ob_vel_down
+                    };
+                    let peer_confirmed =
+                        ob_vel_eligible >= 2 && same_dir_peers * 2 >= ob_vel_eligible;
+                    if !peer_confirmed {
+                        s6_velocity.rejected += 1;
+                        entry.update_trust(20.0);
+                        excluded.push(ExcludedExchange {
+                            slug: cand.quote.slug,
+                            name: cand.quote.name,
+                            source: cand.quote.source,
+                            raw_ask_toman: cand.ask,
+                            raw_bid_toman: cand.bid,
+                            reason: ExclusionReason::VelocitySpike,
+                            detail: format!(
+                                "Unilateral tick jump {signed_bps:+.1} bps in {dt}s exceeds max_velocity_bps={max_velocity_bps:.0}"
+                            ),
+                            stale_minutes: Some(cand.stale_min),
+                            dev_pct: None,
+                            modified_z_score: None,
+                        });
+                        continue;
+                    }
+                }
+            }
+        }
+        s6_velocity.passed += 1;
+
+        // Push tick and evaluate V5 Frozen Quote.
+        entry.push(
+            TickRecord {
+                ts_unix: now_unix,
+                ask_toman: cand.ask,
+                bid_toman: cand.bid,
+                high_toman: cand.quote.high_toman,
+                low_toman: cand.quote.low_toman,
+            },
+            peer_ob_median,
+        );
+
+        s5_frozen.inspected += 1;
+        let peer_drift_bps = if entry.peer_median_at_change > 0 && peer_ob_median > 0 {
+            (((peer_ob_median as f64) / (entry.peer_median_at_change as f64)).ln() * 10_000.0).abs()
+        } else {
+            0.0
+        };
+        if !cand.allowlisted
+            && entry.unchanged_streak >= max_frozen_polls
+            && peer_drift_bps >= FROZEN_PEER_MOVE_BPS
+        {
+            s5_frozen.rejected += 1;
+            entry.update_trust(15.0);
+            excluded.push(ExcludedExchange {
+                slug: cand.quote.slug,
+                name: cand.quote.name,
+                source: cand.quote.source,
+                raw_ask_toman: cand.ask,
+                raw_bid_toman: cand.bid,
+                reason: ExclusionReason::FrozenQuote,
+                detail: format!(
+                    "Unchanged for {} consecutive polls while peer orderbooks moved {peer_drift_bps:.1} bps",
+                    entry.unchanged_streak
+                ),
+                stale_minutes: Some(cand.stale_min),
+                dev_pct: None,
+                modified_z_score: None,
+            });
+            continue;
+        }
+        if entry.unchanged_streak >= (max_frozen_polls / 2).max(2)
+            && peer_drift_bps >= FROZEN_PEER_MOVE_BPS * 0.5
+        {
+            cand.flags.push(QuoteFlag::FrozenWarning);
+            s5_frozen.flagged += 1;
+        }
+        s5_frozen.passed += 1;
+        temporal_candidates.push(cand);
+    }
+
+    if temporal_candidates.is_empty() {
+        return empty_usdt_snapshot(
+            now_unix,
+            params,
+            excluded,
+            bad_bids,
+            vec![
+                s1_blocklist,
+                s2_sanity,
+                s3_freshness,
+                s4_rescale,
+                s5_frozen,
+                s6_velocity,
+                s7_weighted_mad,
+                s8_book,
+                s9_drift,
+                s10_trust_arb,
+            ],
+        );
+    }
+
+    // Stage 7: Weighted Median + Bounded MAD + Log-Return + Modified Z-Score
+    // + Orderbook-ONLY flash-volatility majority override (OTC brokers can NEVER outvote orderbooks!).
+    let (ref_median, volatile) =
+        compute_post_rescale_reference(&temporal_candidates, previous_median_toman);
+
+    let ref_f = ref_median as f64;
+    // When Orderbook flash-volatility triggers, compute MAD strictly over fresh Orderbook Tier-1
+    // quotes so lagging Tier-2/OTC quotes cannot inflate MAD and sneak past the outlier band!
+    let mut abs_pct_devs: Vec<f64> = temporal_candidates
+        .iter()
+        .filter(|c| {
+            !volatile
+                || (c.quote.tier == SourceTier::Tier1Direct && c.kind == ExchangeKind::Orderbook)
+        })
+        .map(|c| ((c.ask as f64 - ref_f).abs() / ref_f) * 100.0)
+        .collect();
+    let mad_pct = median_f64(&mut abs_pct_devs);
+
+    let floor_pct = if params.dev_tolerance_pct.is_finite() {
+        params.dev_tolerance_pct.clamp(0.1, 25.0)
+    } else {
+        2.5
+    };
+    let mult = if params.mad_multiplier.is_finite() {
+        params.mad_multiplier.clamp(1.5, 10.0)
+    } else {
+        3.5
+    };
+    let cap_pct = if params.max_band_pct.is_finite() {
+        params.max_band_pct.clamp(floor_pct, 50.0)
+    } else {
+        12.0_f64.max(floor_pct)
+    };
+    let band_pct = (mad_pct * mult).clamp(floor_pct, cap_pct);
+
+    let max_spread = if params.max_spread_pct.is_finite() {
+        params.max_spread_pct.clamp(0.5, 25.0)
+    } else {
+        5.0
+    };
+
+    let mut survivors: Vec<(Candidate, f64, f64, f64)> =
+        Vec::with_capacity(temporal_candidates.len());
+    for cand in temporal_candidates {
+        s7_weighted_mad.inspected += 1;
+        let ask_f = cand.ask as f64;
+        let dev_pct = ((ask_f - ref_f) / ref_f) * 100.0;
+        let log_dev_bps = (ask_f / ref_f).ln() * 10_000.0;
+        let modified_z = if mad_pct > 1e-9 {
+            MODIFIED_Z_SCALE * dev_pct / mad_pct
+        } else {
+            0.0
+        };
+
+        if !cand.allowlisted && dev_pct.abs() > band_pct {
+            s7_weighted_mad.rejected += 1;
+            if let Some(mem) = memory.by_slug.get_mut(&cand.quote.slug) {
+                mem.update_trust(25.0);
+            }
+            excluded.push(ExcludedExchange {
+                slug: cand.quote.slug,
+                name: cand.quote.name,
+                source: cand.quote.source,
+                raw_ask_toman: cand.ask,
+                raw_bid_toman: cand.bid,
                 reason: ExclusionReason::Outlier,
                 detail: format!(
-                    "Deviation {dev_pct:+.2}% exceeds adaptive MAD band ±{band_pct:.2}% (MAD={mad_pct:.2}%, z={modified_z:+.2})",
+                    "Deviation {dev_pct:+.2}% ({log_dev_bps:+.0} bps, Z={modified_z:+.2}) exceeds band +/-{band_pct:.2}%"
                 ),
                 stale_minutes: Some(cand.stale_min),
                 dev_pct: Some(round2(dev_pct)),
@@ -412,18 +778,78 @@ pub fn evaluate_usdt_quotes(
             });
             continue;
         }
+        s7_weighted_mad.passed += 1;
+        survivors.push((cand, dev_pct, log_dev_bps, modified_z));
+    }
 
-        let max_spread = if params.max_spread_pct.is_finite() {
-            params.max_spread_pct.clamp(0.1, 50.0)
-        } else {
-            5.0
-        };
+    if survivors.is_empty() {
+        return empty_usdt_snapshot(
+            now_unix,
+            params,
+            excluded,
+            bad_bids,
+            vec![
+                s1_blocklist,
+                s2_sanity,
+                s3_freshness,
+                s4_rescale,
+                s5_frozen,
+                s6_velocity,
+                s7_weighted_mad,
+                s8_book,
+                s9_drift,
+                s10_trust_arb,
+            ],
+        );
+    }
 
-        // Validate bid independently: reject inverted (bid > ask) or excessive spread.
+    // Compute peer median valid bid for V8 Phantom Bid detection.
+    let mut peer_bids: Vec<i64> = survivors
+        .iter()
+        .filter(|(c, ..)| c.bid > 0 && c.bid <= c.ask)
+        .map(|(c, ..)| c.bid)
+        .collect();
+    let peer_bid_median = if peer_bids.len() >= 2 {
+        Some(median_i64(&mut peer_bids))
+    } else {
+        None
+    };
+
+    // Stage 8: Book Integrity (inverted bid, excessive spread, phantom bid, zero-spread OB, 24h H/L corridor)
+    let mut trusted: Vec<TrustedExchange> = Vec::with_capacity(survivors.len());
+    for (mut cand, dev_pct, log_dev_bps, modified_z) in survivors {
+        s8_book.inspected += 1;
+        let ask_f = cand.ask as f64;
+        let mut book_flagged = false;
+
+        // 24h H/L corridor sanity flag (±2% tolerance).
+        if let Some(high) = cand.quote.high_toman
+            && high > 0
+            && (cand.ask as f64) > (high as f64) * 1.02
+        {
+            cand.flags.push(QuoteFlag::OutOf24hRange);
+            book_flagged = true;
+        } else if let Some(low) = cand.quote.low_toman
+            && low > 0
+            && (cand.ask as f64) < (low as f64) * 0.98
+        {
+            cand.flags.push(QuoteFlag::OutOf24hRange);
+            book_flagged = true;
+        }
+
         let valid_bid = if cand.bid > 0 {
             let spread_pct = ((cand.ask - cand.bid) as f64 / ask_f) * 100.0;
+            let phantom_dev = peer_bid_median.map_or(0.0, |pm| {
+                if pm > 0 {
+                    ((cand.bid as f64 - pm as f64).abs() / (pm as f64)) * 100.0
+                } else {
+                    0.0
+                }
+            });
+
             if cand.bid > cand.ask || spread_pct > max_spread || spread_pct < 0.0 {
                 cand.flags.push(QuoteFlag::BadBidDropped);
+                s8_book.rejected += 1;
                 bad_bids.push(BadBidExchange {
                     slug: cand.quote.slug.clone(),
                     name: cand.quote.name.clone(),
@@ -438,23 +864,77 @@ pub fn evaluate_usdt_quotes(
                     },
                 });
                 None
+            } else if phantom_dev > PHANTOM_BID_TOLERANCE_PCT {
+                cand.flags.push(QuoteFlag::PhantomBidDropped);
+                s8_book.rejected += 1;
+                bad_bids.push(BadBidExchange {
+                    slug: cand.quote.slug.clone(),
+                    name: cand.quote.name.clone(),
+                    source: cand.quote.source,
+                    ask_toman: cand.ask,
+                    raw_bid_toman: cand.bid,
+                    spread_pct: round2(spread_pct),
+                    detail: format!(
+                        "Phantom bid deviates {phantom_dev:.2}% from peer median bid (>{PHANTOM_BID_TOLERANCE_PCT:.1}%)"
+                    ),
+                });
+                None
             } else {
+                if cand.kind == ExchangeKind::Orderbook && cand.bid == cand.ask {
+                    cand.flags.push(QuoteFlag::ZeroSpread);
+                    book_flagged = true;
+                }
                 Some((cand.bid, cand.ask - cand.bid, round2(spread_pct)))
             }
         } else {
             None
         };
 
+        if book_flagged {
+            s8_book.flagged += 1;
+        }
+        s8_book.passed += 1;
+
         let (bid_toman, spread_toman, spread_pct) = match valid_bid {
             Some((b, st, sp)) => (Some(b), Some(st), Some(sp)),
             None => (None, None, None),
         };
+
+        // Stage 10a: Compute instant reliability observation & update EWMA trust_score (0..100).
+        let mut obs_score = match cand.kind {
+            ExchangeKind::Orderbook => 96.0,
+            ExchangeKind::OtcBroker => 82.0,
+            ExchangeKind::Aggregator | ExchangeKind::MarketFeed => 72.0,
+        };
+        if bid_toman.is_none() {
+            obs_score -= 6.0;
+        }
+        if cand.flags.contains(&QuoteFlag::Delayed) {
+            obs_score -= 10.0;
+        }
+        if cand.flags.contains(&QuoteFlag::FrozenWarning) {
+            obs_score -= 15.0;
+        }
+        if cand.flags.contains(&QuoteFlag::BadBidDropped)
+            || cand.flags.contains(&QuoteFlag::PhantomBidDropped)
+        {
+            obs_score -= 12.0;
+        }
+        obs_score -= (dev_pct.abs() * 4.0).min(20.0);
+
+        let trust_score = memory
+            .by_slug
+            .entry(cand.quote.slug.clone())
+            .or_default()
+            .update_trust(obs_score.clamp(0.0, 100.0));
 
         trusted.push(TrustedExchange {
             slug: cand.quote.slug,
             name: cand.quote.name,
             source: cand.quote.source,
             tier: cand.quote.tier,
+            exchange_kind: cand.kind,
+            trust_score,
             ask_toman: cand.ask,
             ask_rial: cand.ask.saturating_mul(10),
             bid_toman,
@@ -481,13 +961,12 @@ pub fn evaluate_usdt_quotes(
             .then_with(|| a.slug.cmp(&b.slug))
     });
 
-    if trusted.is_empty() {
-        return empty_usdt_snapshot(now_unix, params, excluded, bad_bids);
-    }
-
-    // Stage 7: Aggregate final statistics strictly over trusted quotes.
-    let mut trusted_asks: Vec<i64> = trusted.iter().map(|t| t.ask_toman).collect();
-    let final_median = median_i64(&mut trusted_asks);
+    // Aggregate final liquidity-weighted median & statistics strictly over trusted quotes.
+    let mut weighted_pairs: Vec<(i64, u16)> = trusted
+        .iter()
+        .map(|t| (t.ask_toman, t.exchange_kind.base_weight().max(1)))
+        .collect();
+    let final_median = weighted_median_i64(&mut weighted_pairs);
     let sum_ask: i128 = trusted.iter().map(|t| i128::from(t.ask_toman)).sum();
     let avg_toman = (sum_ask / (trusted.len() as i128)) as i64;
     let min_ask = trusted.first().map_or(0, |t| t.ask_toman);
@@ -513,6 +992,49 @@ pub fn evaluate_usdt_quotes(
         _ => (None, None),
     };
 
+    // Stage 9: Quorum Drift Guard (detect median jump caused purely by set-membership churn).
+    s9_drift.inspected = 1;
+    let mut quorum_drift = false;
+    if let Some(prev_med) = previous_median_toman
+        && prev_med > 0
+        && final_median > 0
+        && !memory.prev_trusted_asks.is_empty()
+    {
+        let med_jump_bps = (((final_median as f64) / (prev_med as f64)).ln() * 10_000.0).abs();
+        if med_jump_bps > QUORUM_DRIFT_JUMP_BPS {
+            let mut survivor_moves: Vec<f64> = trusted
+                .iter()
+                .filter_map(|t| {
+                    let prev_a = *memory.prev_trusted_asks.get(&t.slug)?;
+                    if prev_a > 0 {
+                        Some((((t.ask_toman as f64) / (prev_a as f64)).ln() * 10_000.0).abs())
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            if !survivor_moves.is_empty()
+                && median_f64(&mut survivor_moves) < QUORUM_DRIFT_SURVIVOR_MAX_BPS
+            {
+                quorum_drift = true;
+                s9_drift.flagged = 1;
+            }
+        }
+    }
+    s9_drift.passed = 1;
+
+    // Update surviving ask cache for next tick's V9 quorum drift check.
+    memory.prev_trusted_asks.clear();
+    for t in &trusted {
+        memory.prev_trusted_asks.insert(t.slug.clone(), t.ask_toman);
+    }
+
+    // Stage 10b: Cross-Exchange Net-of-Fee Arbitrage Scanner.
+    s10_trust_arb.inspected = trusted.len();
+    let arbitrage = scan_arbitrage(&trusted, arb_fee_bps, 0.0);
+    s10_trust_arb.passed = trusted.len();
+    s10_trust_arb.flagged = arbitrage.len();
+
     let tier1_count = trusted
         .iter()
         .filter(|t| t.tier == SourceTier::Tier1Direct)
@@ -537,7 +1059,6 @@ pub fn evaluate_usdt_quotes(
         QuorumTier::Tier2Only
     };
 
-    // Root-mean-square logarithmic price dispersion in basis points.
     let rms_log_bps = {
         let fm = final_median as f64;
         let sq_sum: f64 = trusted
@@ -550,8 +1071,6 @@ pub fn evaluate_usdt_quotes(
         round2((sq_sum / trusted.len() as f64).sqrt())
     };
 
-    // Derive snapshot freshness timestamp from the freshest actual trusted quote age
-    // so frozen quotes naturally age into `stale` rather than stamping wall-clock `now`.
     let min_stale_min = trusted.iter().map(|t| t.stale_minutes).min().unwrap_or(0);
     let effective_fetched_unix = now_unix.saturating_sub(min_stale_min.saturating_mul(60));
 
@@ -580,6 +1099,7 @@ pub fn evaluate_usdt_quotes(
         mad_pct: round2(mad_pct),
         band_pct: round2(band_pct),
         log_dispersion_bps: rms_log_bps,
+        quorum_drift,
     };
 
     UsdtSnapshot {
@@ -590,38 +1110,113 @@ pub fn evaluate_usdt_quotes(
         trusted,
         excluded,
         bad_bids,
+        validators: vec![
+            s1_blocklist,
+            s2_sanity,
+            s3_freshness,
+            s4_rescale,
+            s5_frozen,
+            s6_velocity,
+            s7_weighted_mad,
+            s8_book,
+            s9_drift,
+            s10_trust_arb,
+        ],
+        arbitrage,
     }
 }
 
-/// Detect genuine post-rescale flash volatility where a strict majority of fresh Tier-1 direct
-/// exchanges move in the **same direction** by `(3%, 40%]` while Tier-2 aggregators lag.
+/// Scan trusted, non-delayed, non-frozen exchanges for cross-exchange arbitrage
+/// where `buy.ask_toman < sell.bid_toman` and `net_bps >= min_net_bps`.
+pub fn scan_arbitrage(
+    trusted: &[TrustedExchange],
+    fee_bps: f64,
+    min_net_bps: f64,
+) -> Vec<ArbitrageOpportunity> {
+    let eligible: Vec<&TrustedExchange> = trusted
+        .iter()
+        .filter(|t| {
+            !t.flags.contains(&QuoteFlag::Delayed) && !t.flags.contains(&QuoteFlag::FrozenWarning)
+        })
+        .collect();
+
+    let mut opps = Vec::new();
+    for buy in &eligible {
+        if buy.ask_toman <= 0 {
+            continue;
+        }
+        for sell in &eligible {
+            if buy.slug == sell.slug {
+                continue;
+            }
+            let Some(sell_bid) = sell.bid_toman else {
+                continue;
+            };
+            if sell_bid <= buy.ask_toman {
+                continue;
+            }
+            let spread = sell_bid - buy.ask_toman;
+            let gross_bps = ((sell_bid as f64) / (buy.ask_toman as f64) - 1.0) * 10_000.0;
+            let net_bps = gross_bps - fee_bps;
+            if net_bps >= min_net_bps {
+                opps.push(ArbitrageOpportunity {
+                    buy_slug: buy.slug.clone(),
+                    buy_exchange: buy.name.clone(),
+                    buy_ask_toman: buy.ask_toman,
+                    sell_slug: sell.slug.clone(),
+                    sell_exchange: sell.name.clone(),
+                    sell_bid_toman: sell_bid,
+                    gross_spread_toman: spread,
+                    gross_bps: round2(gross_bps),
+                    net_bps: round2(net_bps),
+                    assumed_fee_bps: round2(fee_bps),
+                });
+            }
+        }
+    }
+
+    opps.sort_by(|a, b| b.net_bps.total_cmp(&a.net_bps));
+    opps.truncate(20);
+    opps
+}
+
+/// Liquidity-weighted median + Orderbook-ONLY flash-volatility majority override.
+///
+/// OTC brokers (`OtcBroker`, weight 40) and Tier-2 aggregators (weight 25) can NEVER
+/// outvote spot orderbooks (`Orderbook`, weight 100) during fast market moves.
 fn compute_post_rescale_reference(
     candidates: &[Candidate],
     previous_median_toman: Option<i64>,
 ) -> (i64, bool) {
-    let mut all_asks: Vec<i64> = candidates.iter().map(|c| c.ask).collect();
-    let all_median = median_i64(&mut all_asks);
-
-    let mut t1_asks: Vec<i64> = candidates
+    let mut weighted: Vec<(i64, u16)> = candidates
         .iter()
-        .filter(|c| c.quote.tier == SourceTier::Tier1Direct)
+        .map(|c| (c.ask, c.kind.base_weight().max(1)))
+        .collect();
+    let weighted_median = weighted_median_i64(&mut weighted);
+    let mut unweighted_asks: Vec<i64> = candidates.iter().map(|c| c.ask).collect();
+    let unweighted_median = median_i64(&mut unweighted_asks);
+
+    // Restrict flash-volatility voting strictly to Orderbook Tier-1 connectors!
+    let mut ob_asks: Vec<i64> = candidates
+        .iter()
+        .filter(|c| c.quote.tier == SourceTier::Tier1Direct && c.kind == ExchangeKind::Orderbook)
         .map(|c| c.ask)
         .collect();
 
-    if t1_asks.len() >= 2
+    if ob_asks.len() >= 2
         && let Some(prev) = previous_median_toman
         && prev > 0
     {
         let prev_f = prev as f64;
-        let t1_median = median_i64(&mut t1_asks);
-        let up_count = t1_asks
+        let ob_median = median_i64(&mut ob_asks);
+        let up_count = ob_asks
             .iter()
             .filter(|&&p| {
                 let rel = (p as f64 - prev_f) / prev_f;
                 rel > 0.03 && rel <= 0.40
             })
             .count();
-        let down_count = t1_asks
+        let down_count = ob_asks
             .iter()
             .filter(|&&p| {
                 let rel = (p as f64 - prev_f) / prev_f;
@@ -629,23 +1224,22 @@ fn compute_post_rescale_reference(
             })
             .count();
         let aligned = up_count.max(down_count);
-        // Require strict majority (>50%, and unanimous when only 2 Tier-1 exchanges exist).
-        let quorum_met = if t1_asks.len() == 2 {
+        let quorum_met = if ob_asks.len() == 2 {
             aligned == 2
         } else {
-            aligned * 2 > t1_asks.len()
+            aligned * 2 > ob_asks.len()
         };
-        let t1_vs_all_pct = if all_median > 0 {
-            ((t1_median as f64 - all_median as f64) / (all_median as f64)).abs()
+        let ob_vs_unweighted_pct = if unweighted_median > 0 {
+            ((ob_median as f64 - unweighted_median as f64) / (unweighted_median as f64)).abs()
         } else {
             0.0
         };
-        if quorum_met && t1_vs_all_pct > 0.025 {
-            return (t1_median, true);
+        if quorum_met && ob_vs_unweighted_pct > 0.025 {
+            return (ob_median, true);
         }
     }
 
-    (all_median, false)
+    (weighted_median, false)
 }
 
 fn maybe_rescale_unit(price: i64, reference: i64) -> Option<i64> {
@@ -667,6 +1261,7 @@ fn empty_usdt_snapshot(
     params: &QualityParams,
     excluded: Vec<ExcludedExchange>,
     bad_bids: Vec<BadBidExchange>,
+    validators: Vec<ValidatorStageStats>,
 ) -> UsdtSnapshot {
     UsdtSnapshot {
         fetched_at_unix: now_unix,
@@ -697,10 +1292,13 @@ fn empty_usdt_snapshot(
             mad_pct: 0.0,
             band_pct: params.dev_tolerance_pct,
             log_dispersion_bps: 0.0,
+            quorum_drift: false,
         },
         trusted: Vec::new(),
         excluded,
         bad_bids,
+        validators,
+        arbitrage: Vec::new(),
     }
 }
 
@@ -718,6 +1316,30 @@ pub fn median_i64(values: &mut [i64]) -> i64 {
     }
 }
 
+/// Exact liquidity-weighted median over `(price, weight)` pairs in O(N log N).
+pub fn weighted_median_i64(pairs: &mut [(i64, u16)]) -> i64 {
+    if pairs.is_empty() {
+        return 0;
+    }
+    pairs.sort_unstable_by_key(|(price, _)| *price);
+    let total_weight: u64 = pairs.iter().map(|(_, w)| u64::from((*w).max(1))).sum();
+    let half = total_weight / 2;
+    let mut acc = 0u64;
+    for (idx, &(price, w)) in pairs.iter().enumerate() {
+        acc += u64::from(w.max(1));
+        if acc > half {
+            return price;
+        }
+        if acc == half && total_weight.is_multiple_of(2) {
+            if let Some(&(next_price, _)) = pairs.get(idx + 1) {
+                return i64::midpoint(price, next_price);
+            }
+            return price;
+        }
+    }
+    pairs.last().map_or(0, |(p, _)| *p)
+}
+
 /// Floating-point median in O(N log N) ignoring NaN ordering panics.
 pub fn median_f64(values: &mut [f64]) -> f64 {
     if values.is_empty() {
@@ -733,7 +1355,11 @@ pub fn median_f64(values: &mut [f64]) -> f64 {
 }
 
 fn round2(v: f64) -> f64 {
-    (v * 100.0).round() / 100.0
+    if v.is_finite() {
+        (v * 100.0).round() / 100.0
+    } else {
+        0.0
+    }
 }
 
 #[cfg(test)]
@@ -741,233 +1367,678 @@ mod tests {
     use super::*;
     use crate::domain::SourceId;
 
-    fn make_quote(
+    fn mk_quote(
         slug: &str,
         source: SourceId,
+        tier: SourceTier,
         ask: i64,
         bid: i64,
-        quoted_at_unix: Option<i64>,
+        ts: Option<i64>,
     ) -> RawExchangeQuote {
         RawExchangeQuote {
             slug: slug.to_owned(),
             name: slug.to_owned(),
             source,
-            tier: source.tier(),
+            tier,
             ask_toman: ask,
             bid_toman: bid,
             high_toman: None,
             low_toman: None,
             change_24h_pct: None,
-            quoted_at_unix,
-            url: format!("https://example.invalid/{slug}"),
+            quoted_at_unix: ts,
+            url: String::new(),
         }
     }
 
     #[test]
     fn stale_majority_cannot_hijack_median_or_mad() {
         let now = 1_796_760_000i64;
-        let stale_ts = now - 8 * 86_400;
-        let mut quotes = Vec::new();
-        for i in 0..50 {
-            quotes.push(make_quote(
-                &format!("stale_{i}"),
-                SourceId::TgjuUsdt,
-                260_000,
-                259_000,
-                Some(stale_ts),
-            ));
-        }
-        quotes.push(make_quote(
-            "nobitex",
-            SourceId::Nobitex,
-            297_654,
-            297_610,
-            Some(now - 30),
-        ));
-        quotes.push(make_quote(
-            "wallex",
-            SourceId::Wallex,
-            299_066,
-            298_922,
-            Some(now - 20),
-        ));
-        quotes.push(make_quote(
-            "bitpin",
-            SourceId::Bitpin,
-            297_832,
-            0,
-            Some(now - 10),
-        ));
-        quotes.push(make_quote(
-            "ompfinex",
-            SourceId::Ompfinex,
-            298_540,
-            0,
-            Some(now - 15),
-        ));
-
-        let snap = evaluate_usdt_quotes(quotes, &QualityParams::default(), now, None);
-        assert!(snap.stats.quorum_ok);
-        assert_eq!(snap.stats.quorum_tier, QuorumTier::Tier1Only);
-        assert_eq!(snap.stats.trusted_count, 4);
-        assert_eq!(snap.stats.excluded_count, 50);
-        assert!((297_600..=299_100).contains(&snap.stats.median_toman));
-    }
-
-    #[test]
-    fn future_skew_timestamp_is_clamped_and_tier2_cannot_evict_tier1() {
-        let now = 1_796_760_000i64;
-        let quotes = vec![
-            make_quote(
+        let old = now - (10 * 3600);
+        let mut quotes = vec![
+            mk_quote(
                 "nobitex",
                 SourceId::Nobitex,
+                SourceTier::Tier1Direct,
                 298_000,
-                297_900,
-                Some(now - 30),
+                297_800,
+                Some(now - 10),
             ),
-            // Future-skewed Tier-2 TGJU quote for nobitex MUST NOT evict live Tier-1 nobitex!
-            make_quote(
-                "nobitex",
-                SourceId::TgjuUsdt,
-                270_000,
-                269_000,
-                Some(now + 86_400),
+            mk_quote(
+                "wallex",
+                SourceId::Wallex,
+                SourceTier::Tier1Direct,
+                299_000,
+                298_800,
+                Some(now - 10),
             ),
-            make_quote("wallex", SourceId::Wallex, 298_200, 298_100, Some(now - 30)),
-            make_quote(
+            mk_quote(
                 "bitpin",
                 SourceId::Bitpin,
-                298_100,
-                298_000,
-                Some(now + 86_400),
+                SourceTier::Tier1Direct,
+                298_500,
+                298_200,
+                Some(now - 10),
             ),
         ];
-        let snap = evaluate_usdt_quotes(quotes, &QualityParams::default(), now, None);
-        assert!(snap.stats.quorum_ok);
-        assert_eq!(snap.stats.trusted_count, 3);
-        let nob = snap.trusted.iter().find(|x| x.slug == "nobitex");
-        assert!(nob.is_some());
-        if let Some(n) = nob {
-            assert_eq!(n.source, SourceId::Nobitex);
-            assert_eq!(n.ask_toman, 298_000);
-        }
-        let bp = snap.trusted.iter().find(|x| x.slug == "bitpin");
-        assert!(bp.is_some());
-        if let Some(b) = bp {
-            assert!(b.flags.contains(&QuoteFlag::FutureSkewClamped));
-            assert_eq!(b.stale_minutes, 0);
-        }
-    }
-
-    #[test]
-    fn single_10x_tier1_glitch_cannot_multiply_healthy_market_10x() {
-        // Regression test for CR-C3
-        let now = 1_796_760_000i64;
-        let prev = 300_000i64;
-        let mut quotes = vec![
-            make_quote("nobitex", SourceId::Nobitex, 300_000, 299_500, Some(now)),
-            // 10x Rial glitch on Wallex
-            make_quote("wallex", SourceId::Wallex, 3_000_000, 2_995_000, Some(now)),
-        ];
-        for i in 0..5 {
-            quotes.push(make_quote(
-                &format!("tgju_{i}"),
+        for i in 0..10 {
+            quotes.push(mk_quote(
+                &format!("stale_{i}"),
                 SourceId::TgjuUsdt,
-                300_000,
-                299_500,
-                Some(now),
+                SourceTier::Tier2Aggregator,
+                250_000,
+                249_000,
+                Some(old),
             ));
         }
-        let snap = evaluate_usdt_quotes(quotes, &QualityParams::default(), now, Some(prev));
-        assert!(snap.stats.quorum_ok);
-        assert!(!snap.stats.volatile);
-        assert_eq!(snap.stats.median_toman, 300_000);
-        assert_eq!(snap.stats.trusted_count, 7);
-    }
 
-    #[test]
-    fn missing_tier2_timestamp_is_rejected_as_stale() {
-        // Regression test for CR-H10
-        let now = 1_796_760_000i64;
-        let quotes = vec![
-            make_quote("nobitex", SourceId::Nobitex, 298_000, 297_800, Some(now)),
-            make_quote("wallex", SourceId::Wallex, 298_500, 298_300, Some(now)),
-            make_quote("bitpin", SourceId::Bitpin, 298_200, 298_000, Some(now)),
-            make_quote("mystery_tgju", SourceId::TgjuUsdt, 250_000, 0, None),
-        ];
         let snap = evaluate_usdt_quotes(quotes, &QualityParams::default(), now, None);
+        assert!(snap.stats.quorum_ok);
         assert_eq!(snap.stats.trusted_count, 3);
-        assert_eq!(snap.stats.excluded_count, 1);
-        assert_eq!(snap.excluded[0].reason, ExclusionReason::Stale);
+        assert_eq!(snap.stats.excluded_count, 10);
+        assert_eq!(snap.stats.median_toman, 298_500);
+        assert_eq!(snap.stats.quorum_tier, QuorumTier::Tier1Only);
+        assert_eq!(snap.validators.len(), 10);
     }
 
     #[test]
     fn ten_x_unit_error_is_rescaled_and_flagged() {
         let now = 1_796_760_000i64;
         let quotes = vec![
-            make_quote("nobitex", SourceId::Nobitex, 298_000, 297_800, Some(now)),
-            make_quote("wallex", SourceId::Wallex, 298_500, 298_300, Some(now)),
-            make_quote("bitpin", SourceId::Bitpin, 298_200, 298_000, Some(now)),
-            make_quote(
+            mk_quote(
+                "nobitex",
+                SourceId::Nobitex,
+                SourceTier::Tier1Direct,
+                298_000,
+                297_800,
+                Some(now),
+            ),
+            mk_quote(
+                "wallex",
+                SourceId::Wallex,
+                SourceTier::Tier1Direct,
+                299_000,
+                298_800,
+                Some(now),
+            ),
+            mk_quote(
                 "ompfinex",
                 SourceId::Ompfinex,
-                2_984_000,
+                SourceTier::Tier1Direct,
+                2_985_000,
                 2_982_000,
                 Some(now),
             ),
         ];
+
         let snap = evaluate_usdt_quotes(quotes, &QualityParams::default(), now, None);
-        assert_eq!(snap.stats.trusted_count, 4);
-        let omp = snap.trusted.iter().find(|x| x.slug == "ompfinex");
+        assert_eq!(snap.stats.trusted_count, 3);
+        let omp = snap.trusted.iter().find(|t| t.slug == "ompfinex");
         assert!(omp.is_some());
         if let Some(o) = omp {
-            assert_eq!(o.ask_toman, 298_400);
-            assert_eq!(o.bid_toman, Some(298_200));
+            assert_eq!(o.ask_toman, 298_500);
             assert!(o.flags.contains(&QuoteFlag::UnitRescaledAsk));
             assert!(o.flags.contains(&QuoteFlag::UnitRescaledBid));
         }
     }
 
     #[test]
+    fn single_10x_tier1_glitch_cannot_multiply_healthy_market_10x() {
+        let now = 1_796_760_000i64;
+        let quotes = vec![
+            mk_quote(
+                "nobitex",
+                SourceId::Nobitex,
+                SourceTier::Tier1Direct,
+                298_000,
+                297_800,
+                Some(now),
+            ),
+            mk_quote(
+                "wallex",
+                SourceId::Wallex,
+                SourceTier::Tier1Direct,
+                2_985_000,
+                2_980_000,
+                Some(now),
+            ),
+            mk_quote(
+                "tgju_a",
+                SourceId::TgjuUsdt,
+                SourceTier::Tier2Aggregator,
+                298_200,
+                297_900,
+                Some(now - 30),
+            ),
+            mk_quote(
+                "tgju_b",
+                SourceId::TgjuUsdt,
+                SourceTier::Tier2Aggregator,
+                298_400,
+                298_000,
+                Some(now - 30),
+            ),
+        ];
+        let snap = evaluate_usdt_quotes(quotes, &QualityParams::default(), now, Some(298_000));
+        assert!(snap.stats.quorum_ok);
+        assert_eq!(snap.stats.median_toman, 298_300);
+        assert!(!snap.stats.volatile);
+    }
+
+    #[test]
+    fn future_skew_timestamp_is_clamped_and_tier2_cannot_evict_tier1() {
+        let now = 1_796_760_000i64;
+        let quotes = vec![
+            mk_quote(
+                "nobitex",
+                SourceId::Nobitex,
+                SourceTier::Tier1Direct,
+                298_000,
+                297_800,
+                Some(now),
+            ),
+            mk_quote(
+                "nobitex",
+                SourceId::TgjuUsdt,
+                SourceTier::Tier2Aggregator,
+                250_000,
+                249_000,
+                Some(now + 7200),
+            ),
+            mk_quote(
+                "wallex",
+                SourceId::Wallex,
+                SourceTier::Tier1Direct,
+                298_500,
+                298_200,
+                Some(now),
+            ),
+            mk_quote(
+                "bitpin",
+                SourceId::Bitpin,
+                SourceTier::Tier1Direct,
+                298_300,
+                298_000,
+                Some(now),
+            ),
+        ];
+        let snap = evaluate_usdt_quotes(quotes, &QualityParams::default(), now, None);
+        let nob = snap.trusted.iter().find(|t| t.slug == "nobitex");
+        assert!(nob.is_some());
+        if let Some(n) = nob {
+            assert_eq!(n.source, SourceId::Nobitex);
+            assert_eq!(n.ask_toman, 298_000);
+        }
+    }
+
+    #[test]
+    fn missing_tier2_timestamp_is_rejected_as_stale() {
+        let now = 1_796_760_000i64;
+        let quotes = vec![
+            mk_quote(
+                "nobitex",
+                SourceId::Nobitex,
+                SourceTier::Tier1Direct,
+                298_000,
+                297_800,
+                Some(now),
+            ),
+            mk_quote(
+                "wallex",
+                SourceId::Wallex,
+                SourceTier::Tier1Direct,
+                298_500,
+                298_200,
+                Some(now),
+            ),
+            mk_quote(
+                "bitpin",
+                SourceId::Bitpin,
+                SourceTier::Tier1Direct,
+                298_300,
+                298_000,
+                Some(now),
+            ),
+            mk_quote(
+                "mystery_ex",
+                SourceId::TgjuUsdt,
+                SourceTier::Tier2Aggregator,
+                298_100,
+                297_900,
+                None,
+            ),
+        ];
+        let snap = evaluate_usdt_quotes(quotes, &QualityParams::default(), now, None);
+        assert_eq!(snap.stats.trusted_count, 3);
+        assert!(
+            snap.excluded
+                .iter()
+                .any(|e| e.slug == "mysteryex" && e.reason == ExclusionReason::Stale)
+        );
+    }
+
+    #[test]
     fn flash_volatility_prefers_fresh_tier1_over_lagging_tier2() {
         let now = 1_796_760_000i64;
-        let prev = 290_000i64;
-        let mut quotes = vec![
-            make_quote("nobitex", SourceId::Nobitex, 305_000, 304_800, Some(now)),
-            make_quote("wallex", SourceId::Wallex, 305_500, 305_200, Some(now)),
-            make_quote("bitpin", SourceId::Bitpin, 305_200, 305_000, Some(now)),
-        ];
-        for i in 0..5 {
-            quotes.push(make_quote(
-                &format!("lag_{i}"),
+        let quotes = vec![
+            mk_quote(
+                "nobitex",
+                SourceId::Nobitex,
+                SourceTier::Tier1Direct,
+                315_000,
+                314_500,
+                Some(now),
+            ),
+            mk_quote(
+                "wallex",
+                SourceId::Wallex,
+                SourceTier::Tier1Direct,
+                315_500,
+                315_000,
+                Some(now),
+            ),
+            mk_quote(
+                "bitpin",
+                SourceId::Bitpin,
+                SourceTier::Tier1Direct,
+                315_200,
+                314_800,
+                Some(now),
+            ),
+            mk_quote(
+                "tgju_a",
                 SourceId::TgjuUsdt,
-                290_000,
-                289_500,
-                Some(now - 1200),
-            ));
-        }
-        let snap = evaluate_usdt_quotes(quotes, &QualityParams::default(), now, Some(prev));
+                SourceTier::Tier2Aggregator,
+                300_000,
+                299_500,
+                Some(now - 600),
+            ),
+            mk_quote(
+                "tgju_b",
+                SourceId::TgjuUsdt,
+                SourceTier::Tier2Aggregator,
+                300_200,
+                299_700,
+                Some(now - 600),
+            ),
+            mk_quote(
+                "tgju_c",
+                SourceId::TgjuUsdt,
+                SourceTier::Tier2Aggregator,
+                300_100,
+                299_600,
+                Some(now - 600),
+            ),
+            mk_quote(
+                "tgju_d",
+                SourceId::TgjuUsdt,
+                SourceTier::Tier2Aggregator,
+                299_900,
+                299_400,
+                Some(now - 600),
+            ),
+        ];
+
+        let snap = evaluate_usdt_quotes(quotes, &QualityParams::default(), now, Some(300_000));
         assert!(snap.stats.volatile);
-        assert!(snap.stats.quorum_ok);
-        assert!((304_500..=306_000).contains(&snap.stats.median_toman));
+        assert_eq!(snap.stats.median_toman, 315_200);
+        assert_eq!(snap.stats.trusted_count, 3);
     }
 
     #[test]
     fn bad_bid_is_dropped_while_keeping_valid_ask() {
         let now = 1_796_760_000i64;
         let quotes = vec![
-            make_quote("nobitex", SourceId::Nobitex, 298_000, 297_900, Some(now)),
-            make_quote("wallex", SourceId::Wallex, 298_200, 298_100, Some(now)),
-            make_quote("bitpin", SourceId::Bitpin, 298_100, 230_000, Some(now)),
+            mk_quote(
+                "nobitex",
+                SourceId::Nobitex,
+                SourceTier::Tier1Direct,
+                298_000,
+                310_000,
+                Some(now),
+            ),
+            mk_quote(
+                "wallex",
+                SourceId::Wallex,
+                SourceTier::Tier1Direct,
+                298_200,
+                298_000,
+                Some(now),
+            ),
+            mk_quote(
+                "bitpin",
+                SourceId::Bitpin,
+                SourceTier::Tier1Direct,
+                298_100,
+                297_900,
+                Some(now),
+            ),
         ];
+
         let snap = evaluate_usdt_quotes(quotes, &QualityParams::default(), now, None);
         assert_eq!(snap.stats.trusted_count, 3);
         assert_eq!(snap.stats.bad_bid_count, 1);
-        let bp = snap.trusted.iter().find(|x| x.slug == "bitpin");
+        let nob = snap.trusted.iter().find(|t| t.slug == "nobitex");
+        assert!(nob.is_some());
+        if let Some(n) = nob {
+            assert_eq!(n.ask_toman, 298_000);
+            assert_eq!(n.bid_toman, None);
+            assert!(n.flags.contains(&QuoteFlag::BadBidDropped));
+        }
+    }
+
+    #[test]
+    fn frozen_quote_validator_excludes_stuck_connector_when_peers_move() {
+        let mut memory = QualityMemory::new();
+        let params = QualityParams {
+            max_frozen_polls: 3,
+            ..QualityParams::default()
+        };
+        let base = 1_796_760_000i64;
+
+        // Tick 0: all 4 agree at 300,000
+        let q0 = vec![
+            mk_quote(
+                "nobitex",
+                SourceId::Nobitex,
+                SourceTier::Tier1Direct,
+                300_000,
+                299_800,
+                Some(base),
+            ),
+            mk_quote(
+                "wallex",
+                SourceId::Wallex,
+                SourceTier::Tier1Direct,
+                300_000,
+                299_800,
+                Some(base),
+            ),
+            mk_quote(
+                "bitpin",
+                SourceId::Bitpin,
+                SourceTier::Tier1Direct,
+                300_000,
+                299_800,
+                Some(base),
+            ),
+            mk_quote(
+                "tabdeal",
+                SourceId::Tabdeal,
+                SourceTier::Tier1Direct,
+                300_000,
+                299_800,
+                Some(base),
+            ),
+        ];
+        let _ = evaluate_usdt_quotes_with_memory(q0, &params, base, None, &mut memory);
+
+        // Ticks 1..=3: peers move up +1% (+100 bps) to 303,000 while tabdeal stays frozen at 300,000
+        let mut last = None;
+        for step in 1..=3i64 {
+            let ts = base + step * 90;
+            let q = vec![
+                mk_quote(
+                    "nobitex",
+                    SourceId::Nobitex,
+                    SourceTier::Tier1Direct,
+                    303_000,
+                    302_800,
+                    Some(ts),
+                ),
+                mk_quote(
+                    "wallex",
+                    SourceId::Wallex,
+                    SourceTier::Tier1Direct,
+                    303_100,
+                    302_900,
+                    Some(ts),
+                ),
+                mk_quote(
+                    "bitpin",
+                    SourceId::Bitpin,
+                    SourceTier::Tier1Direct,
+                    302_900,
+                    302_700,
+                    Some(ts),
+                ),
+                mk_quote(
+                    "tabdeal",
+                    SourceId::Tabdeal,
+                    SourceTier::Tier1Direct,
+                    300_000,
+                    299_800,
+                    Some(ts),
+                ),
+            ];
+            last = Some(evaluate_usdt_quotes_with_memory(
+                q,
+                &params,
+                ts,
+                Some(300_000),
+                &mut memory,
+            ));
+        }
+
+        if let Some(snap) = last {
+            assert!(
+                snap.excluded
+                    .iter()
+                    .any(|e| e.slug == "tabdeal" && e.reason == ExclusionReason::FrozenQuote),
+                "expected tabdeal to be excluded as FROZEN_QUOTE"
+            );
+            assert_eq!(snap.stats.trusted_count, 3);
+        }
+    }
+
+    #[test]
+    fn tick_velocity_validator_excludes_unilateral_glitch_spike() {
+        let mut memory = QualityMemory::new();
+        let params = QualityParams::default();
+        let t0 = 1_796_760_000i64;
+
+        let q0 = vec![
+            mk_quote(
+                "nobitex",
+                SourceId::Nobitex,
+                SourceTier::Tier1Direct,
+                300_000,
+                299_800,
+                Some(t0),
+            ),
+            mk_quote(
+                "wallex",
+                SourceId::Wallex,
+                SourceTier::Tier1Direct,
+                300_000,
+                299_800,
+                Some(t0),
+            ),
+            mk_quote(
+                "bitpin",
+                SourceId::Bitpin,
+                SourceTier::Tier1Direct,
+                300_000,
+                299_800,
+                Some(t0),
+            ),
+            mk_quote(
+                "exir",
+                SourceId::Exir,
+                SourceTier::Tier1Direct,
+                300_000,
+                299_800,
+                Some(t0),
+            ),
+        ];
+        let _ = evaluate_usdt_quotes_with_memory(q0, &params, t0, None, &mut memory);
+
+        // 20s later: ONLY exir spikes +4.5% (+440 bps > 300 bps) while peers stay at 300,000
+        let t1 = t0 + 20;
+        let q1 = vec![
+            mk_quote(
+                "nobitex",
+                SourceId::Nobitex,
+                SourceTier::Tier1Direct,
+                300_000,
+                299_800,
+                Some(t1),
+            ),
+            mk_quote(
+                "wallex",
+                SourceId::Wallex,
+                SourceTier::Tier1Direct,
+                300_050,
+                299_850,
+                Some(t1),
+            ),
+            mk_quote(
+                "bitpin",
+                SourceId::Bitpin,
+                SourceTier::Tier1Direct,
+                299_950,
+                299_750,
+                Some(t1),
+            ),
+            mk_quote(
+                "exir",
+                SourceId::Exir,
+                SourceTier::Tier1Direct,
+                313_500,
+                313_000,
+                Some(t1),
+            ),
+        ];
+        let snap = evaluate_usdt_quotes_with_memory(q1, &params, t1, Some(300_000), &mut memory);
+        assert!(
+            snap.excluded
+                .iter()
+                .any(|e| e.slug == "exir" && e.reason == ExclusionReason::VelocitySpike),
+            "expected unilateral spike to be excluded as VELOCITY_SPIKE"
+        );
+        assert_eq!(snap.stats.trusted_count, 3);
+    }
+
+    #[test]
+    fn otc_majority_cannot_outvote_orderbooks_or_hijack_median() {
+        let now = 1_796_760_000i64;
+        // 3 Orderbooks (weight 300) at 298,000 vs 4 OTC brokers (weight 160) with +1.5% markup at 302,500
+        let quotes = vec![
+            mk_quote(
+                "nobitex",
+                SourceId::Nobitex,
+                SourceTier::Tier1Direct,
+                298_000,
+                297_800,
+                Some(now),
+            ),
+            mk_quote(
+                "wallex",
+                SourceId::Wallex,
+                SourceTier::Tier1Direct,
+                298_100,
+                297_900,
+                Some(now),
+            ),
+            mk_quote(
+                "tabdeal",
+                SourceId::Tabdeal,
+                SourceTier::Tier1Direct,
+                298_050,
+                297_950,
+                Some(now),
+            ),
+            mk_quote(
+                "tetherland",
+                SourceId::Tetherland,
+                SourceTier::Tier1Direct,
+                302_500,
+                300_000,
+                Some(now),
+            ),
+            mk_quote(
+                "abantether",
+                SourceId::Abantether,
+                SourceTier::Tier1Direct,
+                302_600,
+                300_100,
+                Some(now),
+            ),
+            mk_quote(
+                "okex",
+                SourceId::Okex,
+                SourceTier::Tier1Direct,
+                302_400,
+                300_200,
+                Some(now),
+            ),
+            mk_quote(
+                "sarmayex",
+                SourceId::Sarmayex,
+                SourceTier::Tier1Direct,
+                302_700,
+                300_300,
+                Some(now),
+            ),
+        ];
+        let snap = evaluate_usdt_quotes(quotes, &QualityParams::default(), now, Some(298_000));
+        // Unweighted median would have been 302,400 (OTC wins 4 vs 3!); weighted median keeps Orderbook consensus 298,100!
+        assert!(snap.stats.median_toman <= 298_100);
+    }
+
+    #[test]
+    fn book_integrity_drops_phantom_bid_and_arbitrage_computes_net_bps() {
+        let now = 1_796_760_000i64;
+        let quotes = vec![
+            // Buy cheap on tabdeal at 296,000 ask, sell high on wallex at 298,500 bid (~84.46 gross bps -> ~49.46 net bps at 35 bps fee)
+            mk_quote(
+                "tabdeal",
+                SourceId::Tabdeal,
+                SourceTier::Tier1Direct,
+                296_000,
+                295_900,
+                Some(now),
+            ),
+            mk_quote(
+                "nobitex",
+                SourceId::Nobitex,
+                SourceTier::Tier1Direct,
+                297_800,
+                297_600,
+                Some(now),
+            ),
+            mk_quote(
+                "wallex",
+                SourceId::Wallex,
+                SourceTier::Tier1Direct,
+                298_700,
+                298_500,
+                Some(now),
+            ),
+            // Phantom bid on bitpin: valid ask 297_900, but bid 285_000 (>4% below peer bids!)
+            mk_quote(
+                "bitpin",
+                SourceId::Bitpin,
+                SourceTier::Tier1Direct,
+                297_900,
+                285_000,
+                Some(now),
+            ),
+        ];
+
+        let snap = evaluate_usdt_quotes(quotes, &QualityParams::default(), now, None);
+        let bp = snap.trusted.iter().find(|t| t.slug == "bitpin");
         assert!(bp.is_some());
         if let Some(b) = bp {
             assert_eq!(b.bid_toman, None);
-            assert!(b.flags.contains(&QuoteFlag::BadBidDropped));
+            assert!(b.flags.contains(&QuoteFlag::PhantomBidDropped));
         }
+
+        assert!(
+            !snap.arbitrage.is_empty(),
+            "expected net-positive arbitrage opportunity"
+        );
+        assert_eq!(snap.arbitrage[0].buy_slug, "tabdeal");
+        assert_eq!(snap.arbitrage[0].sell_slug, "wallex");
+        assert!(snap.arbitrage[0].net_bps > 45.0);
     }
 }

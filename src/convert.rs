@@ -317,10 +317,13 @@ mod tests {
                 mad_pct: 0.2,
                 band_pct: 2.5,
                 log_dispersion_bps: 15.0,
+                quorum_drift: false,
             },
             trusted: Vec::new(),
             excluded: Vec::new(),
             bad_bids: Vec::new(),
+            validators: Vec::new(),
+            arbitrage: Vec::new(),
         }));
         snap.crypto = Arc::from([CryptoAsset {
             symbol: "BTC".to_owned(),

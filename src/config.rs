@@ -408,6 +408,26 @@ impl RuntimeConfig {
         }
         validate_list(&mut errs, "quality.blocklist", &self.quality.blocklist);
         validate_list(&mut errs, "quality.allowlist", &self.quality.allowlist);
+        if !(3..=100).contains(&self.quality.max_frozen_polls) {
+            errs.push(ValidationViolation {
+                field: "quality.max_frozen_polls".to_owned(),
+                reason: "must be in range 3..=100".to_owned(),
+            });
+        }
+        check_f64(
+            &mut errs,
+            "quality.max_velocity_bps",
+            self.quality.max_velocity_bps,
+            50.0,
+            5000.0,
+        );
+        check_f64(
+            &mut errs,
+            "quality.default_arb_fee_bps",
+            self.quality.default_arb_fee_bps,
+            0.0,
+            500.0,
+        );
 
         // Sources bounds (strict allowlist of built-in SourceIds -> zero SSRF)
         for (key, sched) in &self.sources {
@@ -616,6 +636,15 @@ impl RuntimeConfig {
             if let Some(ref v) = q.allowlist {
                 next.quality.allowlist.clone_from(v);
             }
+            if let Some(v) = q.max_frozen_polls {
+                next.quality.max_frozen_polls = v;
+            }
+            if let Some(v) = q.max_velocity_bps {
+                next.quality.max_velocity_bps = v;
+            }
+            if let Some(v) = q.default_arb_fee_bps {
+                next.quality.default_arb_fee_bps = v;
+            }
         }
 
         if let Some(ref srcs) = patch.sources {
@@ -764,6 +793,9 @@ pub struct QualityPatch {
     pub min_trusted: Option<usize>,
     pub blocklist: Option<Vec<String>>,
     pub allowlist: Option<Vec<String>>,
+    pub max_frozen_polls: Option<u32>,
+    pub max_velocity_bps: Option<f64>,
+    pub default_arb_fee_bps: Option<f64>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
