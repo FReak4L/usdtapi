@@ -27,13 +27,21 @@ use crate::domain::{
 use crate::jalali::parse_rfc3339_utc_to_unix;
 use crate::sources::{HttpTextOutcome, SourceError, fetch_text_with_retry};
 
+/// Output of a Tier-1 direct fetch: USDT/IRT quotes plus optional live `TON/IRT` Toman price
+/// piggybacked from multi-pair responses (`Wallex` `TONTMN`, `Exir` `ton-irt`) at zero extra HTTP cost.
+#[derive(Debug, Clone)]
+pub struct Tier1FetchOutput {
+    pub quotes: Vec<RawExchangeQuote>,
+    pub ton_toman: Option<i64>,
+}
+
 /// Unified Tier-1 direct exchange fetcher driven by [`SourceId::spec()`].
 pub async fn fetch_tier1(
     client: &Client,
     source_id: SourceId,
     timeout: Duration,
     now_unix: i64,
-) -> Result<Vec<RawExchangeQuote>, SourceError> {
+) -> Result<Tier1FetchOutput, SourceError> {
     let spec = source_id.spec();
     let outcome = fetch_text_with_retry(
         client,
@@ -50,20 +58,75 @@ pub async fn fetch_tier1(
         return Err(SourceError::Empty { source_id });
     };
 
-    match source_id {
-        SourceId::Nobitex => parse_nobitex_json(&body, now_unix),
-        SourceId::Wallex => parse_wallex_json(&body, now_unix),
-        SourceId::Bitpin => parse_bitpin_json(&body, now_unix),
-        SourceId::Ompfinex => parse_ompfinex_json(&body, now_unix),
-        SourceId::Tabdeal => parse_tabdeal_json(&body, now_unix),
-        SourceId::Exir => parse_exir_json(&body, now_unix),
-        SourceId::Bit24 => parse_bit24_json(&body, now_unix),
-        SourceId::Tetherland => parse_tetherland_json(&body, now_unix),
-        SourceId::Abantether => parse_abantether_json(&body, now_unix),
-        SourceId::Okex => parse_okex_json(&body, now_unix),
-        SourceId::Sarmayex => parse_sarmayex_json(&body, now_unix),
-        _ => Err(SourceError::Empty { source_id }),
+    let (quotes, ton_toman) = match source_id {
+        SourceId::Nobitex => (parse_nobitex_json(&body, now_unix)?, None),
+        SourceId::Wallex => (
+            parse_wallex_json(&body, now_unix)?,
+            extract_wallex_ton_toman(&body),
+        ),
+        SourceId::Bitpin => (parse_bitpin_json(&body, now_unix)?, None),
+        SourceId::Ompfinex => (parse_ompfinex_json(&body, now_unix)?, None),
+        SourceId::Tabdeal => (parse_tabdeal_json(&body, now_unix)?, None),
+        SourceId::Exir => (
+            parse_exir_json(&body, now_unix)?,
+            extract_exir_ton_toman(&body),
+        ),
+        SourceId::Bit24 => (parse_bit24_json(&body, now_unix)?, None),
+        SourceId::Tetherland => (parse_tetherland_json(&body, now_unix)?, None),
+        SourceId::Abantether => (parse_abantether_json(&body, now_unix)?, None),
+        SourceId::Okex => (parse_okex_json(&body, now_unix)?, None),
+        SourceId::Sarmayex => (parse_sarmayex_json(&body, now_unix)?, None),
+        _ => return Err(SourceError::Empty { source_id }),
+    };
+
+    Ok(Tier1FetchOutput { quotes, ton_toman })
+}
+
+/// Piggyback live `TON/IRT` Toman price from Wallex `/v1/markets` (`TONTMN`).
+pub fn extract_wallex_ton_toman(body: &str) -> Option<i64> {
+    #[derive(Deserialize)]
+    struct Root {
+        result: Option<Res>,
     }
+    #[derive(Deserialize)]
+    struct Res {
+        symbols: Option<Syms>,
+    }
+    #[derive(Deserialize)]
+    struct Syms {
+        #[serde(rename = "TONTMN")]
+        ton_tmn: Option<WallexSymbol>,
+    }
+    let stats = serde_json::from_str::<Root>(body)
+        .ok()?
+        .result?
+        .symbols?
+        .ton_tmn?
+        .stats?;
+    stats
+        .ask_price
+        .as_deref()
+        .and_then(parse_whole_int_str)
+        .filter(|&v| v > 0)
+        .or_else(|| {
+            stats
+                .last_price
+                .as_deref()
+                .and_then(parse_whole_int_str)
+                .filter(|&v| v > 0)
+        })
+}
+
+/// Piggyback live `TON/IRT` Toman price from Exir `/v2/orderbooks` (`ton-irt`).
+pub fn extract_exir_ton_toman(body: &str) -> Option<i64> {
+    let mut map: HashMap<String, ExirOrderbook> = serde_json::from_str(body).ok()?;
+    let book = map.remove("ton-irt")?;
+    book.asks
+        .as_deref()
+        .and_then(|r| r.first())
+        .and_then(|l| l.first())
+        .and_then(parse_toman_value)
+        .filter(|&v| v > 0)
 }
 
 /// Shared builder ensuring consistent metadata from `SOURCE_SPECS` and non-zero `ask` guard.
