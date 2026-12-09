@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 280 64" width="280" height="64" fill="none">
+  <g transform="translate(-4 4) scale(0.875)">
+    <path d="M14 12 H50" stroke="#10B981" stroke-width="8" stroke-linecap="round"/>
+    <path d="M16 25 V36 A16 16 0 0 0 48 36 V25" stroke="#10B981" stroke-width="8" stroke-linecap="round"/>
+  </g>
+  <text x="58" y="43" fill="#F8FAFC" font-family="'DejaVu Sans', -apple-system, BlinkMacSystemFont, sans-serif" font-size="33" font-weight="700" letter-spacing="-0.6">usdtapi</text>
+  <circle cx="212" cy="34" r="3.5" fill="#10B981"/>
+  <text x="222" y="39" fill="#10B981" font-family="'DejaVu Sans Mono', monospace" font-size="14" font-weight="700">v0.3</text>
+</svg>
