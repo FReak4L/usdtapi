@@ -9,6 +9,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
   AWS_LC_SYS_CMAKE_BUILDER: "0"
@@ -18,6 +22,7 @@ jobs:
   check-and-test:
     name: Format, Clippy (Pedantic), & Test
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (node24)
         with:
@@ -44,9 +49,15 @@ jobs:
           cargo test --locked --all-targets
           cargo test --locked --no-default-features --all-targets
 
+      - name: Verify market board Python script & unit tests
+        run: |
+          python3 -m py_compile scripts/update-market-board.py scripts/test_update_market_board.py
+          python3 -m unittest discover -s scripts -p 'test_*.py' -v
+
   serverless-adapters:
     name: Serverless Adapters (AWS Lambda & Vercel Rust)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (node24)
         with:
@@ -80,8 +91,9 @@ jobs:
           cargo test --locked --all-targets
 
   supply-chain-and-secrets:
-    name: Supply Chain (cargo-deny) & Secrets (gitleaks)
+    name: Supply Chain (cargo-deny, OSV-Scanner) & Secrets (gitleaks)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (node24)
         with:
@@ -102,6 +114,18 @@ jobs:
         with:
           manifest-path: serverless/vercel/Cargo.toml
           arguments: --config serverless/vercel/deny.toml
+
+      - name: OSV-Scanner vulnerability audit (root, AWS Lambda & Vercel lockfiles)
+        run: |
+          set -euo pipefail
+          osv_bin="${RUNNER_TEMP}/osv-scanner"
+          curl -fsSL "https://github.com/google/osv-scanner/releases/download/v2.7.1/osv-scanner_linux_amd64" -o "${osv_bin}"
+          printf '%s  %s\n' "fb7dab19a8bd9bbe5c3189f09d4b7ee1820c9553a23bac202648a56efd2f6ee8" "${osv_bin}" | sha256sum -c -
+          chmod +x "${osv_bin}"
+          "${osv_bin}" scan \
+            -L Cargo.lock \
+            -L serverless/aws-lambda/Cargo.lock \
+            -L serverless/vercel/Cargo.lock
 
       - name: Gitleaks secret scan
         uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e # v3.0.0 (node24)

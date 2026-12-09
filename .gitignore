@@ -7,8 +7,11 @@ target/
 *.sqlite
 *.sqlite3
 .env
-.env.local
-.env.*.local
+.env.*
+!.env.example
+README.md.tmp
+__pycache__/
+*.py[cod]
 .DS_Store
 *.log
 .wrangler/
