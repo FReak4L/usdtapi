@@ -22,6 +22,8 @@ pub struct MetricsRegistry {
     pub http_5xx_total: AtomicU64,
     pub sse_active_clients: AtomicU64,
     pub alerts_fired_total: AtomicU64,
+    pub webhooks_delivered_total: AtomicU64,
+    pub webhooks_failed_total: AtomicU64,
     latency_buckets: [AtomicU64; 12], // 11 finite bounds + +Inf
     latency_sum_micros: AtomicU64,
     latency_count: AtomicU64,
@@ -44,6 +46,8 @@ impl MetricsRegistry {
             http_5xx_total: AtomicU64::new(0),
             sse_active_clients: AtomicU64::new(0),
             alerts_fired_total: AtomicU64::new(0),
+            webhooks_delivered_total: AtomicU64::new(0),
+            webhooks_failed_total: AtomicU64::new(0),
             latency_buckets: std::array::from_fn(|_| AtomicU64::new(0)),
             latency_sum_micros: AtomicU64::new(0),
             latency_count: AtomicU64::new(0),

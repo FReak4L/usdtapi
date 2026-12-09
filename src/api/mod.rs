@@ -11,7 +11,7 @@ pub mod stream;
 
 use std::sync::Arc;
 
-use tokio::sync::{RwLock, broadcast, watch};
+use tokio::sync::{Mutex, RwLock, broadcast, watch};
 
 use crate::api::metrics::MetricsRegistry;
 use crate::api::ratelimit::RateLimiter;
@@ -28,7 +28,10 @@ pub struct AppState {
     pub poller: Arc<MarketPoller>,
     pub snapshot_rx: watch::Receiver<Arc<MarketSnapshot>>,
     pub event_tx: broadcast::Sender<MarketStreamEvent>,
+    pub shutdown_rx: watch::Receiver<bool>,
     pub config: Arc<RwLock<RuntimeConfig>>,
+    /// Serializes all Runtime Config mutations (patch/reset/rollback/source) across SQLite & RAM.
+    pub config_write_lock: Arc<Mutex<()>>,
     pub poller_settings_tx: watch::Sender<Arc<PollerSettings>>,
     pub rate_limiter: Arc<RateLimiter>,
     pub metrics: Arc<MetricsRegistry>,

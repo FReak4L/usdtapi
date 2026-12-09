@@ -1,21 +1,23 @@
 #![forbid(unsafe_code)]
 //! Production binary entrypoint for `usdtapi`.
 //!
-//! Wires together:
-//! - Structured `tracing` (`text` or `json`)
-//! - Embedded SQLite WAL single-writer [`usdtapi::storage::Store`]
-//! - Decoupled background [`usdtapi::poller::MarketPoller`]
-//! - Intraday snapshot recorder, atomic crossing alert evaluator, and hourly WAL checkpoint loop
-//! - Axum 0.8 HTTP + SSE listener with graceful `SIGINT`/`SIGTERM` shutdown
+//! Hardened in v0.2.0:
+//! - Binds `TcpListener` BEFORE spawning background pollers/maintenance (`CR-L4`).
+//! - Delivers triggered alert webhooks via dedicated SSRF-hardened `reqwest::Client`
+//!   with connect-time DNS validation and bounded concurrency (`CR-C5`, `CR-C6`).
+//! - Never broadcasts private admin alerts onto the public unauthenticated SSE stream (`CR-M10`).
+//! - Wires `shutdown_rx` into SSE streams and joins SQLite writer thread cleanly on exit (`CR-H2`, `CR-M13`).
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use tokio::sync::{RwLock, broadcast, watch};
+use reqwest::Client;
+use tokio::sync::{Mutex, RwLock, Semaphore, broadcast, watch};
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
+use usdtapi::alerts::{build_webhook_client, deliver_webhook};
 use usdtapi::api::AppState;
 use usdtapi::api::metrics::MetricsRegistry;
 use usdtapi::api::ratelimit::RateLimiter;
@@ -41,7 +43,7 @@ async fn run() -> Result<(), String> {
 
     if env_cfg.admin_api_key.is_none() {
         warn!(
-            "USDTAPI_ADMIN_API_KEY is unset or < 32 bytes; /api/v1/admin/* and /api/v1/alerts are fail-closed (403)"
+            "USDTAPI_ADMIN_API_KEY is unset; /api/v1/admin/* and /api/v1/alerts are fail-closed (403)"
         );
     }
 
@@ -52,6 +54,13 @@ async fn run() -> Result<(), String> {
         .map_err(|e| format!("failed to load runtime config: {e}"))?;
 
     let client = build_http_client(env_cfg.upstream_proxy_url.as_deref())?;
+    let webhook_client = build_webhook_client()?;
+
+    // Bind TCP socket BEFORE spawning background pollers/maintenance so EADDRINUSE fails cleanly.
+    let bind_addr = env_cfg.bind_addr;
+    let listener = tokio::net::TcpListener::bind(bind_addr)
+        .await
+        .map_err(|e| format!("failed to bind {bind_addr}: {e}"))?;
 
     let (snapshot_tx, snapshot_rx) =
         watch::channel(Arc::new(MarketSnapshot::empty(now_unix_secs())));
@@ -69,46 +78,44 @@ async fn run() -> Result<(), String> {
     let config_lock = Arc::new(RwLock::new(runtime_cfg));
     let metrics = Arc::new(MetricsRegistry::new());
 
-    // Spawn decoupled background market poller
     let poller_handle = tokio::spawn(poller.clone().run_loop(shutdown_rx.clone()));
-
-    // Spawn intraday sample recorder, atomic alert evaluator, and hourly retention/WAL checkpoint loop
     let maintenance_handle = tokio::spawn(run_maintenance_loop(
         store.clone(),
         snapshot_rx.clone(),
         config_lock.clone(),
         metrics.clone(),
-        event_tx.clone(),
+        webhook_client,
         shutdown_rx.clone(),
     ));
 
-    let bind_addr = env_cfg.bind_addr;
     let state = AppState {
         env: Arc::new(env_cfg),
-        store,
+        store: store.clone(),
         poller,
         snapshot_rx,
         event_tx,
+        shutdown_rx,
         config: config_lock,
+        config_write_lock: Arc::new(Mutex::new(())),
         poller_settings_tx,
         rate_limiter: Arc::new(RateLimiter::new()),
         metrics,
     };
 
     let router = build_router(state);
-    let listener = tokio::net::TcpListener::bind(bind_addr)
-        .await
-        .map_err(|e| format!("failed to bind {bind_addr}: {e}"))?;
-
     info!(version = usdtapi::VERSION, addr = %bind_addr, "usdtapi HTTP/SSE server listening");
 
-    axum::serve(listener, router)
-        .with_graceful_shutdown(shutdown_signal(shutdown_tx))
-        .await
-        .map_err(|e| format!("HTTP server error: {e}"))?;
+    axum::serve(
+        listener,
+        router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal(shutdown_tx))
+    .await
+    .map_err(|e| format!("HTTP server error: {e}"))?;
 
     let _ = poller_handle.await;
     let _ = maintenance_handle.await;
+    store.shutdown().await;
     info!("usdtapi exited cleanly");
     Ok(())
 }
@@ -118,12 +125,13 @@ async fn run_maintenance_loop(
     mut snapshot_rx: watch::Receiver<Arc<MarketSnapshot>>,
     config: Arc<RwLock<usdtapi::config::RuntimeConfig>>,
     metrics: Arc<MetricsRegistry>,
-    event_tx: broadcast::Sender<MarketStreamEvent>,
+    webhook_client: Client,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let mut last_sample_unix: i64 = 0;
+    let webhook_sem = Arc::new(Semaphore::new(8));
     let mut hourly = tokio::time::interval(Duration::from_secs(3600));
-    hourly.tick().await; // skip immediate first tick
+    hourly.tick().await;
 
     loop {
         tokio::select! {
@@ -149,17 +157,30 @@ async fn run_maintenance_loop(
                         Ok(fired) if !fired.is_empty() => {
                             metrics.alerts_fired_total.fetch_add(fired.len() as u64, Ordering::Relaxed);
                             for alert in fired {
-                                info!(alert_id = alert.alert_id, observed = alert.observed_toman, "crossing alert fired");
-                                let _ = event_tx.send(MarketStreamEvent {
-                                    event: "alert_fired".to_owned(),
-                                    version: snap.version,
-                                    fetched_at_utc: snap.fetched_at_utc.clone(),
-                                    median_toman: Some(alert.observed_toman),
-                                    best_buy_toman: Some(usdt.stats.best_buy_toman),
-                                    best_sell_toman: usdt.stats.best_sell_toman,
-                                    trusted_count: usdt.stats.trusted_count,
-                                    quorum_ok: true,
-                                });
+                                info!(
+                                    alert_id = alert.alert_id,
+                                    metric = alert.metric.as_str(),
+                                    observed = alert.observed_toman,
+                                    has_webhook = alert.webhook_url.is_some(),
+                                    "crossing alert fired"
+                                );
+                                // Private admin alerts are delivered strictly via SSRF-hardened HTTPS webhooks
+                                // (never leaked onto the public unauthenticated SSE stream).
+                                if alert.webhook_url.is_some() {
+                                    let wc = webhook_client.clone();
+                                    let m = metrics.clone();
+                                    let sem = webhook_sem.clone();
+                                    tokio::spawn(async move {
+                                        let Ok(_permit) = sem.acquire_owned().await else {
+                                            return;
+                                        };
+                                        if deliver_webhook(&wc, &alert).await {
+                                            m.webhooks_delivered_total.fetch_add(1, Ordering::Relaxed);
+                                        } else {
+                                            m.webhooks_failed_total.fetch_add(1, Ordering::Relaxed);
+                                        }
+                                    });
+                                }
                             }
                         }
                         Err(err) => error!(error = %err, "failed to evaluate alerts"),
@@ -174,8 +195,8 @@ async fn run_maintenance_loop(
                     Err(err) => error!(error = %err, "hourly WAL checkpoint failed"),
                 }
             }
-            _ = shutdown.changed() => {
-                if *shutdown.borrow() {
+            res = shutdown.changed() => {
+                if res.is_err() || *shutdown.borrow() {
                     break;
                 }
             }
@@ -205,7 +226,7 @@ async fn shutdown_signal(shutdown_tx: watch::Sender<bool>) {
         () = terminate => {},
     }
 
-    info!("shutdown signal received; draining connections");
+    info!("shutdown signal received; draining HTTP/SSE connections");
     let _ = shutdown_tx.send(true);
 }
 

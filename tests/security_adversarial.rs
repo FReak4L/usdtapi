@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
-use tokio::sync::{RwLock, broadcast, watch};
+use tokio::sync::{Mutex, RwLock, broadcast, watch};
 use tower::ServiceExt;
 
 use usdtapi::api::AppState;
@@ -38,6 +38,7 @@ fn build_sec_app(admin_key: Option<&str>, burst: u32) -> axum::Router {
     let (snapshot_tx, snapshot_rx) =
         watch::channel(Arc::new(MarketSnapshot::empty(now_unix_secs())));
     let (event_tx, _) = broadcast::channel::<MarketStreamEvent>(16);
+    let (_shutdown_tx, shutdown_rx) = watch::channel(false);
     let (poller_settings_tx, poller_settings_rx) =
         watch::channel(Arc::new(runtime_cfg.to_poller_settings()));
     let client = build_http_client(None).expect("client");
@@ -55,6 +56,7 @@ fn build_sec_app(admin_key: Option<&str>, burst: u32) -> axum::Router {
             admin_api_key: admin_key.map(ToOwned::to_owned),
             metrics_token: None,
             upstream_proxy_url: None,
+            trusted_proxies: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
             log_format: "text".to_owned(),
             cors_origins: "*".to_owned(),
         }),
@@ -62,7 +64,9 @@ fn build_sec_app(admin_key: Option<&str>, burst: u32) -> axum::Router {
         poller,
         snapshot_rx,
         event_tx,
+        shutdown_rx,
         config: Arc::new(RwLock::new(runtime_cfg)),
+        config_write_lock: Arc::new(Mutex::new(())),
         poller_settings_tx,
         rate_limiter: Arc::new(RateLimiter::new()),
         metrics: Arc::new(MetricsRegistry::new()),
