@@ -2,9 +2,9 @@
   "openapi": "3.1.0",
   "info": {
     "title": "usdtapi",
-    "version": "0.2.0",
+    "version": "0.3.0",
     "summary": "Ultra-lean, high-performance Rust financial market & Iranian USDT aggregation REST + SSE API",
-    "description": "Clean-room Rust financial aggregation API combining 4 live Tier-1 direct Iranian exchanges (Nobitex, Wallex, Bitpin, OMPFinex), Tier-2 TGJU enrichment, TGJU Gold/Coin/Forex (ETag/304), and Binance Vision crypto feeds with a hardened MAD + log-return quality engine, RFC 9457 Problem Details errors, SSRF-hardened webhooks, and hot-reloadable Runtime Configuration. Informational market aggregation only; not financial advice.",
+    "description": "Clean-room Rust financial aggregation API combining 11 live Tier-1 direct Iranian exchanges (Nobitex, Wallex, Bitpin, OMPFinex, Tabdeal, Exir, Bit24, TetherLand, AbanTether, OK-EX, Sarmayex), Tier-2 TGJU enrichment, 108+ verified crypto/gold/coin/fiat assets (Binance Vision + TGJU ETag/304), a 10-stage composable validator & net-of-fee arbitrage engine, flexible v1 REST + smart SSE streaming, RFC 9457 Problem Details errors, pure-Rust HMAC-SHA256 SSRF-hardened webhooks, and hot-reloadable Runtime Configuration. Informational market aggregation only; not financial advice.",
     "license": {
       "name": "MIT",
       "identifier": "MIT"
