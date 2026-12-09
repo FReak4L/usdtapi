@@ -12,7 +12,8 @@ Parameters:
   UpstreamProxyUrl:
     Type: String
     Default: ''
-    Description: Optional HTTP/HTTPS/SOCKS5 proxy URL if Iranian exchanges geo-block your AWS region.
+    NoEcho: true
+    Description: Optional HTTP/HTTPS proxy URL if Iranian exchanges geo-block your AWS region.
   AdminApiKey:
     Type: String
     Default: ''

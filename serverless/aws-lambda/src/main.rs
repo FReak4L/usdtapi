@@ -9,13 +9,15 @@
 //!   isolating per-IP rate limiting and failed-auth lockouts across callers.
 //! - Refreshes market snapshots lazily on-demand via [`MarketPoller::poll_due`]
 //!   bounded by `USDTAPI_SERVERLESS_REFRESH_SEC` (`15..=600`, default `30`),
-//!   skipping upstream calls entirely on warm hits and `/health/live`.
+//!   gated strictly to public market routes and serialized via a singleflight
+//!   mutex so warm hits, non-market endpoints, and concurrent cold callers stay safe.
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 
 use axum::Router;
 use axum::extract::{ConnectInfo, Request, State};
+use axum::http::Method;
 use axum::middleware::{self, Next};
 use axum::response::Response;
 use lambda_http::request::RequestContext;
@@ -27,9 +29,9 @@ use tracing_subscriber::EnvFilter;
 use usdtapi::alerts::build_webhook_client;
 use usdtapi::api::AppState;
 use usdtapi::api::metrics::MetricsRegistry;
-use usdtapi::api::ratelimit::RateLimiter;
+use usdtapi::api::ratelimit::{RateLimiter, extract_client_ip};
 use usdtapi::api::router::build_router;
-use usdtapi::config::EnvConfig;
+use usdtapi::config::{EnvConfig, IpNet, is_trusted_proxy};
 use usdtapi::domain::MarketSnapshot;
 use usdtapi::jalali::now_unix_secs;
 use usdtapi::poller::{MarketPoller, MarketStreamEvent};
@@ -45,6 +47,7 @@ const MAX_REFRESH_SEC: i64 = 600;
 struct RefreshState {
     app: AppState,
     refresh_sec: i64,
+    refresh_lock: Arc<Mutex<()>>,
 }
 
 #[tokio::main]
@@ -129,9 +132,11 @@ async fn run() -> Result<(), String> {
 
 /// Wrap `usdtapi`'s production router with Lambda client-IP extraction and lazy snapshot refresh.
 fn build_lambda_router(state: AppState, refresh_sec: i64) -> Router {
+    let alb_trusted_proxies = Arc::new(build_alb_trusted_proxies(&state.env.trusted_proxies));
     let refresh_ctx = RefreshState {
         app: state.clone(),
         refresh_sec,
+        refresh_lock: Arc::new(Mutex::new(())),
     };
 
     build_router(state)
@@ -139,46 +144,145 @@ fn build_lambda_router(state: AppState, refresh_sec: i64) -> Router {
             refresh_ctx,
             ensure_fresh_snapshot,
         ))
-        .layer(middleware::from_fn(inject_lambda_client_ip))
+        .layer(middleware::from_fn_with_state(
+            alb_trusted_proxies,
+            inject_lambda_client_ip,
+        ))
+}
+
+fn build_alb_trusted_proxies(configured: &[IpNet]) -> Vec<IpNet> {
+    let mut trusted = configured.to_vec();
+    for loopback in [
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V6(Ipv6Addr::LOCALHOST),
+    ] {
+        if !is_trusted_proxy(loopback, &trusted) {
+            trusted.push(IpNet::from(loopback));
+        }
+    }
+    trusted
 }
 
 /// Inject AWS-verified caller IP from Lambda [`RequestContext`] into [`ConnectInfo<SocketAddr>`]
 /// before `usdtapi`'s rate limiter and auth-lockout middleware execute.
-async fn inject_lambda_client_ip(mut req: Request, next: Next) -> Response {
-    if let Some(ip) = extract_lambda_source_ip(&req) {
+async fn inject_lambda_client_ip(
+    State(alb_trusted_proxies): State<Arc<Vec<IpNet>>>,
+    mut req: Request,
+    next: Next,
+) -> Response {
+    if let Some(ip) = extract_lambda_source_ip(&req, &alb_trusted_proxies) {
         req.extensions_mut()
             .insert(ConnectInfo(SocketAddr::new(ip, 0)));
     }
     next.run(req).await
 }
 
-fn extract_lambda_source_ip(req: &Request) -> Option<IpAddr> {
-    let raw = match req.request_context_ref()? {
-        RequestContext::ApiGatewayV2(ctx) => ctx.http.source_ip.as_deref(),
-        RequestContext::ApiGatewayV1(ctx) => ctx.identity.source_ip.as_deref(),
+fn extract_lambda_source_ip(req: &Request, alb_trusted_proxies: &[IpNet]) -> Option<IpAddr> {
+    match req.request_context_ref()? {
+        RequestContext::ApiGatewayV2(ctx) => ctx
+            .http
+            .source_ip
+            .as_deref()
+            .and_then(|raw| raw.trim().parse::<IpAddr>().ok()),
+        RequestContext::ApiGatewayV1(ctx) => ctx
+            .identity
+            .source_ip
+            .as_deref()
+            .and_then(|raw| raw.trim().parse::<IpAddr>().ok()),
+        RequestContext::Alb(_) => {
+            let peer = IpAddr::V4(Ipv4Addr::LOCALHOST);
+            let extracted = if is_trusted_proxy(peer, alb_trusted_proxies) {
+                extract_client_ip(Some(peer), req.headers(), alb_trusted_proxies)
+            } else {
+                let with_loopback = build_alb_trusted_proxies(alb_trusted_proxies);
+                extract_client_ip(Some(peer), req.headers(), &with_loopback)
+            };
+            (extracted != peer).then_some(extracted)
+        }
         _ => None,
-    }?;
-    raw.trim().parse::<IpAddr>().ok()
+    }
+}
+
+/// Return `true` only for valid public market routes that consume snapshot data.
+fn should_trigger_lazy_refresh(method: &Method, path: &str) -> bool {
+    if *method == Method::POST {
+        return path == "/api/v1/convert/batch";
+    }
+    if *method != Method::GET && *method != Method::HEAD {
+        return false;
+    }
+    if matches!(
+        path,
+        "/api/v1/usdt"
+            | "/api/v1/usdt/exchanges"
+            | "/api/v1/usdt/top"
+            | "/api/v1/usdt/excluded"
+            | "/api/v1/usdt/validators"
+            | "/api/v1/usdt/arbitrage"
+            | "/api/v1/assets"
+            | "/api/v1/markets"
+            | "/api/v1/markets/crypto"
+            | "/api/v1/markets/gold"
+            | "/api/v1/markets/fiat"
+            | "/api/v1/convert"
+            | "/api/v1/history/daily"
+            | "/api/v1/history/samples"
+            | "/api/v1/stream"
+    ) {
+        return true;
+    }
+    if let Some(slug) = path.strip_prefix("/api/v1/usdt/exchanges/") {
+        return !slug.is_empty() && !slug.contains('/');
+    }
+    if let Some(rest) = path.strip_prefix("/api/v1/markets/") {
+        let mut parts = rest.split('/');
+        return matches!(
+            (parts.next(), parts.next(), parts.next()),
+            (Some(cat), Some(sym), None) if !cat.is_empty() && !sym.is_empty()
+        );
+    }
+    false
+}
+
+fn snapshot_needs_refresh(snap: &MarketSnapshot, now_unix: i64, refresh_sec: i64) -> bool {
+    snap.version == 0
+        || snap.usdt.is_none()
+        || now_unix.saturating_sub(snap.fetched_at_unix) >= refresh_sec
 }
 
 /// Lazily refresh market snapshots on cold starts or when the cached snapshot ages past
-/// `refresh_sec`, relying on `MarketPoller`'s per-source `in_flight` guard and TTL.
+/// `refresh_sec`, gated strictly to public market routes and serialized under a singleflight
+/// mutex so concurrent cold requests do not race into spurious `503` responses.
 async fn ensure_fresh_snapshot(
     State(ctx): State<RefreshState>,
     req: Request,
     next: Next,
 ) -> Response {
-    if req.uri().path() != "/health/live" {
-        let needs_refresh = {
-            let snap = ctx.app.snapshot_rx.borrow().clone();
-            snap.usdt.is_none()
-                || now_unix_secs().saturating_sub(snap.fetched_at_unix) >= ctx.refresh_sec
-        };
-        if needs_refresh {
-            let _ = ctx.app.poller.poll_due(false).await;
-        }
+    if should_trigger_lazy_refresh(req.method(), req.uri().path()) {
+        refresh_snapshot_if_stale(&ctx).await;
     }
     next.run(req).await
+}
+
+async fn refresh_snapshot_if_stale(ctx: &RefreshState) {
+    if !snapshot_needs_refresh(
+        &ctx.app.snapshot_rx.borrow(),
+        now_unix_secs(),
+        ctx.refresh_sec,
+    ) {
+        return;
+    }
+
+    let _guard = ctx.refresh_lock.lock().await;
+    if !snapshot_needs_refresh(
+        &ctx.app.snapshot_rx.borrow(),
+        now_unix_secs(),
+        ctx.refresh_sec,
+    ) {
+        return;
+    }
+
+    let _ = ctx.app.poller.poll_due(false).await;
 }
 
 fn resolve_lambda_db_path(env_val: Option<&str>) -> String {
@@ -400,6 +504,7 @@ mod tests {
         assert!(rl_header.contains("r=1"), "expected r=1, got {rl_header}");
 
         // Verify API Gateway v1 extraction and ALB fallback.
+        let alb_trusted = build_alb_trusted_proxies(&[]);
         let mut v1_ctx = ApiGatewayProxyRequestContext::default();
         v1_ctx.identity.source_ip = Some("203.0.113.42".to_owned());
         let v1_req = Request::builder()
@@ -408,7 +513,7 @@ mod tests {
             .body(Body::empty())
             .expect("v1 req");
         assert_eq!(
-            extract_lambda_source_ip(&v1_req),
+            extract_lambda_source_ip(&v1_req, &alb_trusted),
             Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 42)))
         );
 
@@ -417,7 +522,174 @@ mod tests {
             .extension(RequestContext::Alb(AlbTargetGroupRequestContext::default()))
             .body(Body::empty())
             .expect("alb req");
-        assert_eq!(extract_lambda_source_ip(&alb_req), None);
+        assert_eq!(extract_lambda_source_ip(&alb_req, &alb_trusted), None);
+    }
+
+    #[tokio::test]
+    async fn alb_xff_extraction_handles_multi_header_trusted_proxies_and_rate_limit_isolation() {
+        let trusted_cidr = build_alb_trusted_proxies(&[IpNet::parse("10.0.0.0/8").expect("cidr")]);
+
+        // Rightmost non-trusted hop wins over client-spoofed leftmost IP.
+        let alb_single = Request::builder()
+            .uri("/api/v1/usdt")
+            .header("x-forwarded-for", "1.2.3.4, 203.0.113.55")
+            .extension(RequestContext::Alb(AlbTargetGroupRequestContext::default()))
+            .body(Body::empty())
+            .expect("alb single");
+        assert_eq!(
+            extract_lambda_source_ip(&alb_single, &trusted_cidr),
+            Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 55)))
+        );
+
+        // Multi-header XFF: rightmost header wins and trusted proxy hops in 10.0.0.0/8 are skipped.
+        let alb_multi = Request::builder()
+            .uri("/api/v1/usdt")
+            .header("x-forwarded-for", "1.1.1.1")
+            .header("x-forwarded-for", "198.51.100.77, 10.20.30.40")
+            .extension(RequestContext::Alb(AlbTargetGroupRequestContext::default()))
+            .body(Body::empty())
+            .expect("alb multi");
+        assert_eq!(
+            extract_lambda_source_ip(&alb_multi, &trusted_cidr),
+            Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 77)))
+        );
+
+        // Trusted-only XFF must never fall back to spoofable x-real-ip.
+        let alb_trusted_only = Request::builder()
+            .uri("/api/v1/usdt")
+            .header("x-forwarded-for", "10.0.0.1, 127.0.0.1")
+            .header("x-real-ip", "203.0.113.99")
+            .extension(RequestContext::Alb(AlbTargetGroupRequestContext::default()))
+            .body(Body::empty())
+            .expect("alb trusted only");
+        assert_eq!(
+            extract_lambda_source_ip(&alb_trusted_only, &trusted_cidr),
+            None
+        );
+
+        // Without XFF, valid untrusted x-real-ip is accepted.
+        let alb_xri = Request::builder()
+            .uri("/api/v1/usdt")
+            .header("x-real-ip", "203.0.113.88")
+            .extension(RequestContext::Alb(AlbTargetGroupRequestContext::default()))
+            .body(Body::empty())
+            .expect("alb xri");
+        assert_eq!(
+            extract_lambda_source_ip(&alb_xri, &trusted_cidr),
+            Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 88)))
+        );
+
+        // End-to-end ALB traffic isolates per-IP rate limit buckets instead of collapsing to 127.0.0.1.
+        let harness = build_warm_test_harness(1, 60);
+        let alb_req = |xff: &str| {
+            Request::builder()
+                .uri("/api/v1/usdt")
+                .header("x-forwarded-for", xff)
+                .extension(RequestContext::Alb(AlbTargetGroupRequestContext::default()))
+                .body(Body::empty())
+                .expect("alb req")
+        };
+        let first_a = harness
+            .app
+            .clone()
+            .oneshot(alb_req("198.51.100.11"))
+            .await
+            .expect("ok");
+        assert_eq!(first_a.status(), StatusCode::OK);
+        let second_a = harness
+            .app
+            .clone()
+            .oneshot(alb_req("198.51.100.11"))
+            .await
+            .expect("ok");
+        assert_eq!(second_a.status(), StatusCode::TOO_MANY_REQUESTS);
+        let first_b = harness
+            .app
+            .clone()
+            .oneshot(alb_req("198.51.100.22"))
+            .await
+            .expect("ok");
+        assert_eq!(first_b.status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn should_trigger_lazy_refresh_gates_public_market_routes_strictly() {
+        for path in [
+            "/api/v1/usdt",
+            "/api/v1/usdt/exchanges",
+            "/api/v1/usdt/exchanges/nobitex",
+            "/api/v1/usdt/top",
+            "/api/v1/usdt/excluded",
+            "/api/v1/usdt/validators",
+            "/api/v1/usdt/arbitrage",
+            "/api/v1/assets",
+            "/api/v1/markets",
+            "/api/v1/markets/crypto",
+            "/api/v1/markets/gold",
+            "/api/v1/markets/fiat",
+            "/api/v1/markets/crypto/btc",
+            "/api/v1/convert",
+            "/api/v1/history/daily",
+            "/api/v1/history/samples",
+            "/api/v1/stream",
+        ] {
+            assert!(
+                should_trigger_lazy_refresh(&Method::GET, path),
+                "GET {path} should trigger lazy refresh"
+            );
+            assert!(
+                should_trigger_lazy_refresh(&Method::HEAD, path),
+                "HEAD {path} should trigger lazy refresh"
+            );
+            assert!(
+                !should_trigger_lazy_refresh(&Method::POST, path),
+                "POST {path} must not trigger lazy refresh"
+            );
+        }
+
+        assert!(should_trigger_lazy_refresh(
+            &Method::POST,
+            "/api/v1/convert/batch"
+        ));
+        assert!(!should_trigger_lazy_refresh(
+            &Method::GET,
+            "/api/v1/convert/batch"
+        ));
+        assert!(!should_trigger_lazy_refresh(
+            &Method::DELETE,
+            "/api/v1/usdt"
+        ));
+
+        for blocked in [
+            "/api/v1/admin/config",
+            "/api/v1/admin/poll",
+            "/api/v1/admin/raw",
+            "/api/v1/alerts",
+            "/api/v1/alerts/123",
+            "/api/v1/alerts/123/test",
+            "/health/live",
+            "/health/ready",
+            "/docs",
+            "/openapi.json",
+            "/metrics",
+            "/",
+            "/favicon.ico",
+            "/api/v1/unknown",
+            "/api/v1/usdt-evil",
+            "/api/v1/usdt/exchanges/",
+            "/api/v1/usdt/exchanges/nobitex/extra",
+            "/api/v1/markets/crypto/btc/extra",
+            "/api/v1/markets/unknown-single",
+        ] {
+            assert!(
+                !should_trigger_lazy_refresh(&Method::GET, blocked),
+                "GET {blocked} must never trigger lazy refresh"
+            );
+            assert!(
+                !should_trigger_lazy_refresh(&Method::POST, blocked),
+                "POST {blocked} must never trigger lazy refresh"
+            );
+        }
     }
 
     #[tokio::test]
