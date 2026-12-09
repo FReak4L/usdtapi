@@ -1112,7 +1112,12 @@ pub fn resolve_builtin_symbol(raw: &str) -> Option<&'static str> {
         }
     }
     for t in GOLD_CATALOG.iter().chain(FIAT_CATALOG.iter()) {
-        if t.symbol == up || t.key.eq_ignore_ascii_case(&up) || t.aliases.contains(&up.as_str()) {
+        if t.symbol == up || t.aliases.contains(&up.as_str()) {
+            return Some(t.symbol);
+        }
+    }
+    for t in GOLD_CATALOG.iter().chain(FIAT_CATALOG.iter()) {
+        if t.key.eq_ignore_ascii_case(&up) {
             return Some(t.symbol);
         }
     }
@@ -1124,10 +1129,37 @@ pub fn builtin_requires_usdt(symbol: &str) -> bool {
     if symbol == "USDT" {
         return true;
     }
-    if CRYPTO_CATALOG.iter().any(|c| c.symbol == symbol) {
+    if CRYPTO_CATALOG
+        .iter()
+        .any(|c| c.symbol == symbol && c.binance_pair.is_some())
+    {
         return true;
     }
     GOLD_CATALOG
         .iter()
         .any(|g| g.symbol == symbol && g.rial_per_unit_divisor.is_none())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_builtin_symbol_prefers_aliases_over_upstream_keys() {
+        assert_eq!(resolve_builtin_symbol("SILVER"), Some("SILVER999"));
+        assert_eq!(resolve_builtin_symbol("silver"), Some("SILVER999"));
+        assert_eq!(resolve_builtin_symbol("XAG"), Some("XAG"));
+        assert_eq!(resolve_builtin_symbol("SILVER_OUNCE"), Some("XAG"));
+        assert_eq!(resolve_builtin_symbol("price_dollar_rl"), Some("USD"));
+        assert_eq!(resolve_builtin_symbol("silver_999"), Some("SILVER999"));
+    }
+
+    #[test]
+    fn direct_toman_ton_does_not_require_usdt_anchor() {
+        assert!(!builtin_requires_usdt("TON"));
+        assert!(builtin_requires_usdt("BTC"));
+        assert!(builtin_requires_usdt("USDT"));
+        assert!(builtin_requires_usdt("XAG"));
+        assert!(!builtin_requires_usdt("SILVER999"));
+    }
 }

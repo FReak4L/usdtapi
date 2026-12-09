@@ -108,7 +108,13 @@ pub fn days_from_civil(year: i32, month: u8, day: u8) -> i64 {
 /// Validate a `YYYY-MM-DD` Gregorian calendar date strictly (ASCII digits + real day-in-month).
 pub fn is_valid_gregorian_day(s: &str) -> bool {
     let b = s.as_bytes();
-    if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
+    if b.len() != 10
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || !b[0..4].iter().all(u8::is_ascii_digit)
+        || !b[5..7].iter().all(u8::is_ascii_digit)
+        || !b[8..10].iter().all(u8::is_ascii_digit)
+    {
         return false;
     }
     let Ok(year) = s[0..4].parse::<i32>() else {
@@ -299,7 +305,18 @@ pub fn parse_rfc3339_utc_to_unix(raw: &str) -> Option<i64> {
         || (bytes[10] != b'T' && bytes[10] != b' ')
         || bytes[13] != b':'
         || bytes[16] != b':'
+        || !bytes[11..13].iter().all(u8::is_ascii_digit)
+        || !bytes[14..16].iter().all(u8::is_ascii_digit)
+        || !bytes[17..19].iter().all(u8::is_ascii_digit)
     {
+        return None;
+    }
+    let frac = &bytes[19..bytes.len() - 1];
+    let valid_frac = frac.is_empty()
+        || ((2..=10).contains(&frac.len())
+            && frac[0] == b'.'
+            && frac[1..].iter().all(u8::is_ascii_digit));
+    if !valid_frac {
         return None;
     }
     let date_part = trimmed.get(0..10)?;
@@ -408,5 +425,32 @@ mod tests {
             parse_rfc3339_utc_to_unix("2026-12-08T15:42:00.123Z"),
             Some(1_796_744_520)
         );
+    }
+
+    #[test]
+    fn gregorian_day_and_rfc3339_reject_signs_and_trailing_junk() {
+        assert!(is_valid_gregorian_day("2026-01-01"));
+        assert!(!is_valid_gregorian_day("2026-+1-+1"));
+        assert!(!is_valid_gregorian_day("+026-01-01"));
+        assert!(!is_valid_gregorian_day("2026-02-29"));
+
+        assert_eq!(
+            parse_rfc3339_utc_to_unix("2026-12-08T15:42:00Z"),
+            Some(1_796_744_520)
+        );
+        assert_eq!(
+            parse_rfc3339_utc_to_unix("2026-12-08T15:42:00.123456789Z"),
+            Some(1_796_744_520)
+        );
+        assert_eq!(parse_rfc3339_utc_to_unix("2026-12-08T15:42:00junkZ"), None);
+        assert_eq!(parse_rfc3339_utc_to_unix("2026-12-08T15:42:00.Z"), None);
+        assert_eq!(
+            parse_rfc3339_utc_to_unix("2026-12-08T15:42:00.1234567890Z"),
+            None
+        );
+        assert_eq!(parse_rfc3339_utc_to_unix("2026-+1-+1T15:42:00Z"), None);
+        assert_eq!(parse_rfc3339_utc_to_unix("2026-12-08T+5:42:00Z"), None);
+        assert_eq!(parse_rfc3339_utc_to_unix("2026-12-08T15:+2:00Z"), None);
+        assert_eq!(parse_rfc3339_utc_to_unix("2026-12-08T15:42:+0Z"), None);
     }
 }

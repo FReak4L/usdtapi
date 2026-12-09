@@ -99,15 +99,22 @@ fn resolve_symbol_in_snapshot(snapshot: &MarketSnapshot, raw: &str) -> Option<St
     None
 }
 
+fn is_direct_toman_crypto(asset: &crate::domain::CryptoAsset) -> bool {
+    asset.price_toman > 0
+        && (asset.symbol.eq_ignore_ascii_case("TON")
+            || (asset.price_micro_usd <= 0
+                && (!asset.price_usd.is_finite() || asset.price_usd <= 0.0)))
+}
+
 fn asset_requires_usdt(snapshot: &MarketSnapshot, code: &str) -> bool {
-    if builtin_requires_usdt(code) {
-        return true;
-    }
-    if snapshot
+    if let Some(c) = snapshot
         .crypto
         .iter()
-        .any(|c| c.symbol.eq_ignore_ascii_case(code))
+        .find(|c| c.symbol.eq_ignore_ascii_case(code))
     {
+        return !is_direct_toman_crypto(c);
+    }
+    if builtin_requires_usdt(code) {
         return true;
     }
     snapshot.gold.iter().chain(snapshot.fiat.iter()).any(|a| {
@@ -213,17 +220,26 @@ fn asset_unit_in_toman(
         _ => {}
     }
 
-    // 1. Check live crypto slice (USD-priced via micro_usd * usdt_toman, or direct Toman fallback for TON)
+    // 1. Check live crypto slice (direct Toman for TON, else full-precision USD * usdt_toman)
     if let Some(asset) = snapshot
         .crypto
         .iter()
         .find(|c| c.symbol.eq_ignore_ascii_case(code))
     {
-        if asset.price_micro_usd > 0
-            && let Some(u) = usdt_toman
-        {
-            let usd = (asset.price_micro_usd as f64) / 1_000_000.0;
-            return Ok(usd * (u as f64));
+        if is_direct_toman_crypto(asset) {
+            return Ok(asset.price_toman as f64);
+        }
+        if let Some(u) = usdt_toman {
+            let usd = if asset.price_usd.is_finite() && asset.price_usd > 0.0 {
+                asset.price_usd
+            } else if asset.price_micro_usd > 0 {
+                (asset.price_micro_usd as f64) / 1_000_000.0
+            } else {
+                0.0
+            };
+            if usd > 0.0 {
+                return Ok(usd * (u as f64));
+            }
         }
         if asset.price_toman > 0 {
             return Ok(asset.price_toman as f64);
@@ -429,5 +445,109 @@ mod tests {
             convert_assets(&snap, 10.0, "FAKECOIN", "irt", ConversionMetric::Median),
             Err(ConvertError::UnsupportedAsset("FAKECOIN".to_owned()))
         );
+    }
+
+    #[test]
+    fn ton_direct_toman_converts_without_usdt_and_is_exact_across_metrics() {
+        let mut snap = sample_snapshot();
+        snap.crypto = Arc::from([CryptoAsset {
+            symbol: "TON".to_owned(),
+            name: "Toncoin".to_owned(),
+            name_fa: "تون‌کوین".to_owned(),
+            price_micro_usd: 3_000_000,
+            price_usd: 3.0,
+            price_toman: 900_000,
+            price_rial: 9_000_000,
+            change_24h_pct: 0.0,
+            high_24h_usd: 3.0,
+            low_24h_usd: 3.0,
+        }]);
+
+        // Exact direct-Toman conversion across all USDT metrics (BestBuy/BestSell must not distort TON->IRT).
+        for metric in [
+            ConversionMetric::Median,
+            ConversionMetric::BestBuy,
+            ConversionMetric::BestSell,
+            ConversionMetric::Avg,
+        ] {
+            let res = convert_assets(&snap, 2.0, "ton", "irt", metric);
+            assert!(res.is_ok(), "metric {metric:?} failed: {res:?}");
+            if let Ok(r) = res {
+                assert_eq!(r.result_rounded_toman, Some(1_800_000));
+                assert!((r.unit_rate - 900_000.0).abs() < 1e-6);
+            }
+        }
+
+        // Works even when USDT snapshot is completely absent and price_micro_usd == 0.
+        snap.usdt = None;
+        snap.crypto = Arc::from([CryptoAsset {
+            symbol: "TON".to_owned(),
+            name: "Toncoin".to_owned(),
+            name_fa: "تون‌کوین".to_owned(),
+            price_micro_usd: 0,
+            price_usd: 0.0,
+            price_toman: 912_500,
+            price_rial: 9_125_000,
+            change_24h_pct: 0.0,
+            high_24h_usd: 0.0,
+            low_24h_usd: 0.0,
+        }]);
+        let no_usdt = convert_assets(&snap, 1.0, "TON", "IRT", ConversionMetric::Median);
+        assert!(no_usdt.is_ok());
+        if let Ok(r) = no_usdt {
+            assert_eq!(r.result_rounded_toman, Some(912_500));
+            assert_eq!(r.usdt_reference_toman, None);
+        }
+    }
+
+    #[test]
+    fn sub_cent_crypto_uses_full_precision_price_usd() {
+        let mut snap = sample_snapshot();
+        snap.crypto = Arc::from([
+            CryptoAsset {
+                symbol: "PEPE".to_owned(),
+                name: "Pepe".to_owned(),
+                name_fa: "پپه".to_owned(),
+                price_micro_usd: 6,
+                price_usd: 0.000_006_49,
+                price_toman: 2,
+                price_rial: 20,
+                change_24h_pct: 0.0,
+                high_24h_usd: 0.000_007,
+                low_24h_usd: 0.000_006,
+            },
+            CryptoAsset {
+                symbol: "MICRO".to_owned(),
+                name: "Micro".to_owned(),
+                name_fa: "میکرو".to_owned(),
+                price_micro_usd: 0,
+                price_usd: 0.000_000_49,
+                price_toman: 0,
+                price_rial: 0,
+                change_24h_pct: 0.0,
+                high_24h_usd: 0.0,
+                low_24h_usd: 0.0,
+            },
+        ]);
+
+        // 1,000,000 PEPE * $0.00000649 * 300,000 IRT = 1,947,000 IRT (NOT 1,800,000 from truncated micro_usd=6).
+        let pepe = convert_assets(&snap, 1_000_000.0, "PEPE", "IRT", ConversionMetric::Median);
+        assert!(pepe.is_ok());
+        if let Ok(r) = pepe {
+            assert_eq!(r.result_rounded_toman, Some(1_947_000));
+        }
+
+        // Sub-micro coin ($0.00000049, micro_usd=0) still converts cleanly via full-precision price_usd.
+        let micro = convert_assets(
+            &snap,
+            10_000_000.0,
+            "MICRO",
+            "IRT",
+            ConversionMetric::Median,
+        );
+        assert!(micro.is_ok());
+        if let Ok(r) = micro {
+            assert_eq!(r.result_rounded_toman, Some(1_470_000));
+        }
     }
 }

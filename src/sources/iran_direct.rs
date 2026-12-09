@@ -899,7 +899,10 @@ pub fn parse_sarmayex_json(
     let data = parsed.data.ok_or(SourceError::Empty {
         source_id: SourceId::Sarmayex,
     })?;
-    let fallback_ts = data.last_update.unwrap_or(now_unix);
+    let fallback_ts = data
+        .last_update
+        .filter(|&t| t > 1_600_000_000)
+        .unwrap_or(now_unix);
     let item = data
         .currencies
         .unwrap_or_default()
@@ -1098,6 +1101,18 @@ mod tests {
             assert_eq!(q[0].ask_toman, 301_323);
             assert_eq!(q[0].bid_toman, 296_541);
             assert_eq!(q[0].quoted_at_unix, Some(1_796_778_329));
+        }
+    }
+
+    #[test]
+    fn parse_sarmayex_filters_zero_and_invalid_last_update_timestamps() {
+        let now = 1_796_760_000i64;
+        let sarm = r#"{"data":{"last_update":0,"currencies":[{"symbol":"USDT","sell_price":"301,323","buy_price":"296,541","updated_at":0}]}}"#;
+        let res = parse_sarmayex_json(sarm, now);
+        assert!(res.is_ok());
+        if let Ok(q) = res {
+            assert_eq!(q.len(), 1);
+            assert_eq!(q[0].quoted_at_unix, Some(now));
         }
     }
 }

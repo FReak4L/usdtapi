@@ -334,6 +334,40 @@ pub fn build_binance_chunk_urls(pairs: &[String]) -> Vec<String> {
         .collect()
 }
 
+/// Outcome of a chunked Binance Vision fetch, preserving partial-chunk failure visibility.
+#[derive(Debug, Clone)]
+pub struct BinanceFetchOutcome {
+    pub assets: Vec<CryptoAsset>,
+    pub partial_error: Option<String>,
+    /// Canonical uppercase symbols belonging exclusively to chunks that failed to fetch/parse.
+    pub failed_symbols: Vec<String>,
+}
+
+#[cfg(feature = "server")]
+fn symbol_for_binance_pair(pair: &str) -> String {
+    CRYPTO_CATALOG
+        .iter()
+        .find(|c| c.binance_pair == Some(pair))
+        .map_or_else(
+            || {
+                pair.strip_suffix("USDT")
+                    .unwrap_or(pair)
+                    .to_ascii_uppercase()
+            },
+            |c| c.symbol.to_owned(),
+        )
+}
+
+/// Sort crypto assets in deterministic catalog order (`BTC`, `ETH`, `TON`, `BNB`, `SOL`, ... then custom).
+pub fn sort_crypto_assets(assets: &mut [CryptoAsset]) {
+    assets.sort_by_key(|a| {
+        CRYPTO_CATALOG
+            .iter()
+            .position(|c| c.symbol == a.symbol)
+            .unwrap_or(usize::MAX)
+    });
+}
+
 /// Fetch all enabled Binance Vision crypto pairs in parallel `<= 20`-symbol chunks.
 #[cfg(feature = "server")]
 pub async fn fetch_binance_vision(
@@ -342,7 +376,7 @@ pub async fn fetch_binance_vision(
     usdt_median_toman: i64,
     now_unix: i64,
     assets_cfg: &AssetsRuntimeConfig,
-) -> Result<Vec<CryptoAsset>, SourceError> {
+) -> Result<BinanceFetchOutcome, SourceError> {
     let disabled: HashSet<String> = assets_cfg
         .disabled
         .iter()
@@ -366,6 +400,11 @@ pub async fn fetch_binance_vision(
         }
     }
 
+    let chunk_symbols: Vec<Vec<String>> = pairs
+        .chunks(BINANCE_CHUNK_SIZE)
+        .filter(|chunk| !chunk.is_empty())
+        .map(|chunk| chunk.iter().map(|p| symbol_for_binance_pair(p)).collect())
+        .collect();
     let urls = build_binance_chunk_urls(&pairs);
     if urls.is_empty() {
         return Err(SourceError::Empty {
@@ -374,10 +413,10 @@ pub async fn fetch_binance_vision(
     }
 
     let mut set = tokio::task::JoinSet::new();
-    for url in urls {
+    for (chunk_idx, url) in urls.into_iter().enumerate() {
         let c = client.clone();
         set.spawn(async move {
-            fetch_text_with_retry(
+            let res = fetch_text_with_retry(
                 &c,
                 SourceId::BinanceVision,
                 &url,
@@ -386,27 +425,48 @@ pub async fn fetch_binance_vision(
                 timeout,
                 MAX_UPSTREAM_JSON_BYTES,
             )
-            .await
+            .await;
+            (chunk_idx, res)
         });
     }
 
     let mut all_assets = Vec::with_capacity(pairs.len());
     let mut last_err: Option<SourceError> = None;
+    let mut failed_chunks = 0usize;
+    let mut chunk_succeeded = vec![false; chunk_symbols.len()];
     while let Some(joined) = set.join_next().await {
         match joined {
-            Ok(Ok(HttpTextOutcome::Ok { body, .. })) => {
+            Ok((chunk_idx, Ok(HttpTextOutcome::Ok { body, .. }))) => {
                 match parse_binance_vision_json_with_config(
                     &body,
                     usdt_median_toman,
                     Some(now_unix),
                     assets_cfg,
                 ) {
-                    Ok(mut chunk_assets) => all_assets.append(&mut chunk_assets),
-                    Err(err) => last_err = Some(err),
+                    Ok(mut chunk_assets) => {
+                        chunk_succeeded[chunk_idx] = true;
+                        all_assets.append(&mut chunk_assets);
+                    }
+                    Err(err) => {
+                        failed_chunks += 1;
+                        last_err = Some(err);
+                    }
                 }
             }
-            Ok(Err(err)) => last_err = Some(err),
-            _ => {}
+            Ok((chunk_idx, Ok(HttpTextOutcome::NotModified))) => {
+                chunk_succeeded[chunk_idx] = true;
+            }
+            Ok((_chunk_idx, Err(err))) => {
+                failed_chunks += 1;
+                last_err = Some(err);
+            }
+            Err(join_err) => {
+                failed_chunks += 1;
+                last_err = Some(SourceError::Transport {
+                    source_id: SourceId::BinanceVision,
+                    message: format!("binance chunk task failed: {join_err}"),
+                });
+            }
         }
     }
 
@@ -416,15 +476,29 @@ pub async fn fetch_binance_vision(
         }));
     }
 
-    // Preserve deterministic catalog order (BTC, ETH, BNB, SOL, ... then custom watchlist).
-    all_assets.sort_by_key(|a| {
-        CRYPTO_CATALOG
-            .iter()
-            .position(|c| c.symbol == a.symbol)
-            .unwrap_or(usize::MAX)
-    });
+    let mut failed_symbols = Vec::new();
+    for (idx, &succeeded) in chunk_succeeded.iter().enumerate() {
+        if !succeeded {
+            failed_symbols.extend(chunk_symbols[idx].iter().cloned());
+        }
+    }
 
-    Ok(all_assets)
+    // Preserve deterministic catalog order (BTC, ETH, BNB, SOL, ... then custom watchlist).
+    sort_crypto_assets(&mut all_assets);
+    let partial_error = if failed_chunks > 0 {
+        Some(last_err.map_or_else(
+            || format!("{failed_chunks} binance chunk(s) failed"),
+            |e| format!("{failed_chunks} binance chunk(s) failed: {e}"),
+        ))
+    } else {
+        None
+    };
+
+    Ok(BinanceFetchOutcome {
+        assets: all_assets,
+        partial_error,
+        failed_symbols,
+    })
 }
 
 /// Pure deterministic parser for Binance Vision `/api/v3/ticker/24hr`.
@@ -438,6 +512,15 @@ pub fn parse_binance_vision_json(
         None,
         &AssetsRuntimeConfig::default(),
     )
+}
+
+fn parse_positive_f64(raw: &str) -> Option<f64> {
+    let v = raw.trim().parse::<f64>().ok()?;
+    if v.is_finite() && v > 0.0 {
+        Some(v)
+    } else {
+        None
+    }
 }
 
 /// Pure deterministic parser rejecting `BREAK`/halted tickers (`closeTime` > 15m old or `quoteVolume <= 0`).
@@ -503,15 +586,18 @@ pub fn parse_binance_vision_json_with_config(
             continue;
         };
 
-        let Some(micro_usd) = parse_micro_usd(&t.last_price) else {
+        let Some(price_usd) = parse_positive_f64(&t.last_price) else {
             continue;
         };
-        if micro_usd <= 0 {
-            continue;
-        }
-        let price_usd = (micro_usd as f64) / 1_000_000.0;
+        let micro_usd = parse_micro_usd(&t.last_price).unwrap_or(0);
         let price_toman = if usdt_median_toman > 0 {
-            ((i128::from(micro_usd) * i128::from(usdt_median_toman) + 500_000) / 1_000_000) as i64
+            let raw = price_usd * (usdt_median_toman as f64);
+            if raw.is_finite() && (0.0..=9_007_199_254_740_992.0).contains(&raw) {
+                raw.round() as i64
+            } else {
+                ((i128::from(micro_usd) * i128::from(usdt_median_toman) + 500_000) / 1_000_000)
+                    as i64
+            }
         } else {
             0
         };
@@ -650,6 +736,51 @@ mod tests {
         for url in urls {
             let commas = url.matches(',').count();
             assert!(commas < BINANCE_CHUNK_SIZE);
+        }
+    }
+
+    #[test]
+    fn binance_vision_preserves_sub_cent_and_sub_micro_usd_precision() {
+        let now_unix = 1_796_778_000i64;
+        let fresh_ms = (now_unix - 10) * 1_000;
+        let json_pepe = format!(
+            r#"[
+                {{"symbol":"PEPEUSDT","lastPrice":"0.00000649","priceChangePercent":"2.5","highPrice":"0.00000700","lowPrice":"0.00000600","quoteVolume":"5000000.0","closeTime":{fresh_ms}}}
+            ]"#
+        );
+        let res = parse_binance_vision_json_with_config(
+            &json_pepe,
+            300_000,
+            Some(now_unix),
+            &AssetsRuntimeConfig::default(),
+        );
+        assert!(res.is_ok());
+        if let Ok(items) = res {
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].symbol, "PEPE");
+            assert!((items[0].price_usd - 0.000_006_49).abs() < 1e-12);
+            assert_eq!(items[0].price_micro_usd, 6);
+            assert_eq!(items[0].price_toman, 2);
+        }
+
+        // Sub-micro coin ($0.00000049, micro_usd rounds to 0) MUST be preserved, NOT dropped!
+        let json_sub_micro = format!(
+            r#"[
+                {{"symbol":"PEPEUSDT","lastPrice":"0.00000049","priceChangePercent":"1.0","highPrice":"0.00000055","lowPrice":"0.00000045","quoteVolume":"100000.0","closeTime":{fresh_ms}}}
+            ]"#
+        );
+        let res2 = parse_binance_vision_json_with_config(
+            &json_sub_micro,
+            300_000,
+            Some(now_unix),
+            &AssetsRuntimeConfig::default(),
+        );
+        assert!(res2.is_ok());
+        if let Ok(items) = res2 {
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].symbol, "PEPE");
+            assert!((items[0].price_usd - 0.000_000_49).abs() < 1e-12);
+            assert_eq!(items[0].price_micro_usd, 0);
         }
     }
 }
