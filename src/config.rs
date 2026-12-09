@@ -1,0 +1,643 @@
+//! Bootstrap environment configuration and hyper-flexible Runtime Configuration
+//! with compile-time hard `min..=max` security bounds.
+
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+
+use serde::{Deserialize, Serialize};
+
+use crate::domain::SourceId;
+use crate::poller::{PollerSettings, SourceSchedule};
+use crate::quality::QualityParams;
+
+/// Minimum required length (in bytes) for `USDTAPI_ADMIN_API_KEY` before admin routes activate.
+pub const MIN_ADMIN_KEY_LEN: usize = 32;
+
+/// Static process-level configuration read exclusively from environment variables at startup.
+///
+/// Security-sensitive transport settings (`bind_addr`, `admin_api_key`, `upstream_proxy_url`)
+/// are intentionally immutable at runtime.
+#[derive(Debug, Clone)]
+pub struct EnvConfig {
+    pub bind_addr: SocketAddr,
+    pub db_path: String,
+    pub admin_api_key: Option<String>,
+    pub metrics_token: Option<String>,
+    pub upstream_proxy_url: Option<String>,
+    pub log_format: String,
+    pub cors_origins: String,
+}
+
+impl EnvConfig {
+    /// Load startup configuration from process environment variables with fail-closed defaults.
+    pub fn from_env() -> Result<Self, String> {
+        let bind_raw =
+            std::env::var("USDTAPI_BIND_ADDR").unwrap_or_else(|_| "127.0.0.1:8080".to_owned());
+        let bind_addr: SocketAddr = bind_raw
+            .parse()
+            .map_err(|e| format!("invalid USDTAPI_BIND_ADDR '{bind_raw}': {e}"))?;
+
+        let db_path =
+            std::env::var("USDTAPI_DB_PATH").unwrap_or_else(|_| "./data/usdtapi.db".to_owned());
+
+        let admin_api_key = std::env::var("USDTAPI_ADMIN_API_KEY")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| s.len() >= MIN_ADMIN_KEY_LEN);
+
+        let metrics_token = std::env::var("USDTAPI_METRICS_TOKEN")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+
+        let upstream_proxy_url = std::env::var("UPSTREAM_PROXY_URL")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+
+        let log_format = std::env::var("USDTAPI_LOG_FORMAT").unwrap_or_else(|_| "text".to_owned());
+        let cors_origins = std::env::var("USDTAPI_CORS_ORIGINS").unwrap_or_else(|_| "*".to_owned());
+
+        Ok(Self {
+            bind_addr,
+            db_path,
+            admin_api_key,
+            metrics_token,
+            upstream_proxy_url,
+            log_format,
+            cors_origins,
+        })
+    }
+}
+
+/// Machine-readable field validation violation mapped directly to RFC 9457 `invalid_params`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ValidationViolation {
+    pub field: String,
+    pub reason: String,
+}
+
+/// Storage and retention knobs tunable at runtime.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StorageRuntimeConfig {
+    pub snapshot_interval_min: u64,
+    pub retention_days: u64,
+}
+
+impl Default for StorageRuntimeConfig {
+    fn default() -> Self {
+        Self {
+            snapshot_interval_min: 20,
+            retention_days: 90,
+        }
+    }
+}
+
+/// HTTP caching, rate-limiting, SSE, and presentation knobs tunable at runtime.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HttpRuntimeConfig {
+    pub cache_max_age_sec: u64,
+    pub stale_while_revalidate_sec: u64,
+    pub max_fresh_age_sec: i64,
+    pub rate_limit_rpm: u32,
+    pub rate_limit_burst: u32,
+    pub max_sse_clients: usize,
+    pub manual_poll_cooldown_sec: u64,
+    pub default_currency_unit: String,
+    pub digest_hour: u8,
+}
+
+impl Default for HttpRuntimeConfig {
+    fn default() -> Self {
+        Self {
+            cache_max_age_sec: 15,
+            stale_while_revalidate_sec: 60,
+            max_fresh_age_sec: 180,
+            rate_limit_rpm: 120,
+            rate_limit_burst: 30,
+            max_sse_clients: 500,
+            manual_poll_cooldown_sec: 10,
+            default_currency_unit: "IRT".to_owned(),
+            digest_hour: 21,
+        }
+    }
+}
+
+/// Complete hot-reloadable Runtime Configuration persisted in SQLite and broadcast via `watch`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RuntimeConfig {
+    pub version: u64,
+    pub quality: QualityParams,
+    pub sources: BTreeMap<String, SourceSchedule>,
+    pub storage: StorageRuntimeConfig,
+    pub http: HttpRuntimeConfig,
+}
+
+impl Default for RuntimeConfig {
+    fn default() -> Self {
+        let mut sources = BTreeMap::new();
+        for id in SourceId::ALL {
+            let poll_interval_sec = match id {
+                SourceId::Nobitex | SourceId::Wallex | SourceId::Bitpin | SourceId::Ompfinex => 30,
+                SourceId::BinanceVision => 60,
+                SourceId::TgjuUsdt | SourceId::TgjuMarket => 120,
+            };
+            sources.insert(
+                id.as_str().to_owned(),
+                SourceSchedule {
+                    enabled: true,
+                    poll_interval_sec,
+                    timeout_ms: 6_000,
+                },
+            );
+        }
+        Self {
+            version: 1,
+            quality: QualityParams::default(),
+            sources,
+            storage: StorageRuntimeConfig::default(),
+            http: HttpRuntimeConfig::default(),
+        }
+    }
+}
+
+impl RuntimeConfig {
+    /// Convert into [`PollerSettings`] consumed by the background poller tasks.
+    pub fn to_poller_settings(&self) -> PollerSettings {
+        let mut map = std::collections::HashMap::with_capacity(SourceId::ALL.len());
+        for id in SourceId::ALL {
+            let sched = self
+                .sources
+                .get(id.as_str())
+                .cloned()
+                .unwrap_or(SourceSchedule {
+                    enabled: true,
+                    poll_interval_sec: 60,
+                    timeout_ms: 6_000,
+                });
+            map.insert(id, sched);
+        }
+        PollerSettings {
+            quality: self.quality.clone(),
+            sources: map,
+            manual_poll_cooldown_sec: self.http.manual_poll_cooldown_sec,
+        }
+    }
+
+    /// Validate all fields against compile-time hard safety bounds.
+    ///
+    /// Rejects self-DDoS (`poll_interval_sec < 15`), zero-quote collapse (`mad_multiplier < 1.5`),
+    /// unbounded blocklist CPU `DoS` (`> 200` items), and unknown source IDs.
+    pub fn validate(&self) -> Result<(), Vec<ValidationViolation>> {
+        let mut errs = Vec::new();
+
+        // Quality bounds
+        check_f64(
+            &mut errs,
+            "quality.dev_tolerance_pct",
+            self.quality.dev_tolerance_pct,
+            0.5,
+            15.0,
+        );
+        check_f64(
+            &mut errs,
+            "quality.mad_multiplier",
+            self.quality.mad_multiplier,
+            1.5,
+            10.0,
+        );
+        check_f64(
+            &mut errs,
+            "quality.max_band_pct",
+            self.quality.max_band_pct,
+            3.0,
+            25.0,
+        );
+        if self.quality.max_band_pct < self.quality.dev_tolerance_pct {
+            errs.push(ValidationViolation {
+                field: "quality.max_band_pct".to_owned(),
+                reason: "must be >= quality.dev_tolerance_pct".to_owned(),
+            });
+        }
+        check_i64(
+            &mut errs,
+            "quality.max_stale_minutes",
+            self.quality.max_stale_minutes,
+            5,
+            4320,
+        );
+        check_i64(
+            &mut errs,
+            "quality.stale_warn_minutes",
+            self.quality.stale_warn_minutes,
+            1,
+            1440,
+        );
+        if self.quality.stale_warn_minutes > self.quality.max_stale_minutes {
+            errs.push(ValidationViolation {
+                field: "quality.stale_warn_minutes".to_owned(),
+                reason: "must be <= quality.max_stale_minutes".to_owned(),
+            });
+        }
+        check_i64(
+            &mut errs,
+            "quality.max_future_skew_minutes",
+            self.quality.max_future_skew_minutes,
+            1,
+            120,
+        );
+        check_f64(
+            &mut errs,
+            "quality.max_spread_pct",
+            self.quality.max_spread_pct,
+            0.5,
+            25.0,
+        );
+        if !(1..=30).contains(&self.quality.min_trusted) {
+            errs.push(ValidationViolation {
+                field: "quality.min_trusted".to_owned(),
+                reason: "must be in range 1..=30".to_owned(),
+            });
+        }
+        validate_list(&mut errs, "quality.blocklist", &self.quality.blocklist);
+        validate_list(&mut errs, "quality.allowlist", &self.quality.allowlist);
+
+        // Sources bounds (strict allowlist of built-in SourceIds -> zero SSRF)
+        for (key, sched) in &self.sources {
+            if SourceId::parse(key).is_none() {
+                errs.push(ValidationViolation {
+                    field: format!("sources.{key}"),
+                    reason: "unknown source id; arbitrary external sources are forbidden"
+                        .to_owned(),
+                });
+                continue;
+            }
+            check_u64(
+                &mut errs,
+                &format!("sources.{key}.poll_interval_sec"),
+                sched.poll_interval_sec,
+                15,
+                3600,
+            );
+            check_u64(
+                &mut errs,
+                &format!("sources.{key}.timeout_ms"),
+                sched.timeout_ms,
+                1500,
+                30_000,
+            );
+        }
+
+        // Storage bounds
+        check_u64(
+            &mut errs,
+            "storage.snapshot_interval_min",
+            self.storage.snapshot_interval_min,
+            1,
+            1440,
+        );
+        check_u64(
+            &mut errs,
+            "storage.retention_days",
+            self.storage.retention_days,
+            7,
+            730,
+        );
+
+        // HTTP bounds
+        check_u64(
+            &mut errs,
+            "http.cache_max_age_sec",
+            self.http.cache_max_age_sec,
+            0,
+            600,
+        );
+        check_u64(
+            &mut errs,
+            "http.stale_while_revalidate_sec",
+            self.http.stale_while_revalidate_sec,
+            0,
+            3600,
+        );
+        check_i64(
+            &mut errs,
+            "http.max_fresh_age_sec",
+            self.http.max_fresh_age_sec,
+            15,
+            7200,
+        );
+        check_u64(
+            &mut errs,
+            "http.rate_limit_rpm",
+            u64::from(self.http.rate_limit_rpm),
+            10,
+            10_000,
+        );
+        check_u64(
+            &mut errs,
+            "http.rate_limit_burst",
+            u64::from(self.http.rate_limit_burst),
+            5,
+            500,
+        );
+        check_u64(
+            &mut errs,
+            "http.max_sse_clients",
+            self.http.max_sse_clients as u64,
+            1,
+            2000,
+        );
+        check_u64(
+            &mut errs,
+            "http.manual_poll_cooldown_sec",
+            self.http.manual_poll_cooldown_sec,
+            5,
+            600,
+        );
+        if !matches!(self.http.default_currency_unit.as_str(), "IRT" | "IRR") {
+            errs.push(ValidationViolation {
+                field: "http.default_currency_unit".to_owned(),
+                reason: "must be \"IRT\" or \"IRR\"".to_owned(),
+            });
+        }
+        if self.http.digest_hour > 23 {
+            errs.push(ValidationViolation {
+                field: "http.digest_hour".to_owned(),
+                reason: "must be in range 0..=23".to_owned(),
+            });
+        }
+
+        if errs.is_empty() { Ok(()) } else { Err(errs) }
+    }
+
+    /// Apply a partial patch, increment version, and validate the resulting config atomically.
+    pub fn apply_patch(
+        &self,
+        patch: &RuntimeConfigPatch,
+    ) -> Result<Self, Vec<ValidationViolation>> {
+        let mut next = self.clone();
+
+        if let Some(ref q) = patch.quality {
+            if let Some(v) = q.dev_tolerance_pct {
+                next.quality.dev_tolerance_pct = v;
+            }
+            if let Some(v) = q.mad_multiplier {
+                next.quality.mad_multiplier = v;
+            }
+            if let Some(v) = q.max_band_pct {
+                next.quality.max_band_pct = v;
+            }
+            if let Some(v) = q.max_stale_minutes {
+                next.quality.max_stale_minutes = v;
+            }
+            if let Some(v) = q.stale_warn_minutes {
+                next.quality.stale_warn_minutes = v;
+            }
+            if let Some(v) = q.max_future_skew_minutes {
+                next.quality.max_future_skew_minutes = v;
+            }
+            if let Some(v) = q.max_spread_pct {
+                next.quality.max_spread_pct = v;
+            }
+            if let Some(v) = q.min_trusted {
+                next.quality.min_trusted = v;
+            }
+            if let Some(ref v) = q.blocklist {
+                next.quality.blocklist.clone_from(v);
+            }
+            if let Some(ref v) = q.allowlist {
+                next.quality.allowlist.clone_from(v);
+            }
+        }
+
+        if let Some(ref srcs) = patch.sources {
+            for (k, sp) in srcs {
+                let entry = next
+                    .sources
+                    .entry(k.clone())
+                    .or_insert_with(|| SourceSchedule {
+                        enabled: true,
+                        poll_interval_sec: 60,
+                        timeout_ms: 6_000,
+                    });
+                if let Some(v) = sp.enabled {
+                    entry.enabled = v;
+                }
+                if let Some(v) = sp.poll_interval_sec {
+                    entry.poll_interval_sec = v;
+                }
+                if let Some(v) = sp.timeout_ms {
+                    entry.timeout_ms = v;
+                }
+            }
+        }
+
+        if let Some(ref st) = patch.storage {
+            if let Some(v) = st.snapshot_interval_min {
+                next.storage.snapshot_interval_min = v;
+            }
+            if let Some(v) = st.retention_days {
+                next.storage.retention_days = v;
+            }
+        }
+
+        if let Some(ref h) = patch.http {
+            if let Some(v) = h.cache_max_age_sec {
+                next.http.cache_max_age_sec = v;
+            }
+            if let Some(v) = h.stale_while_revalidate_sec {
+                next.http.stale_while_revalidate_sec = v;
+            }
+            if let Some(v) = h.max_fresh_age_sec {
+                next.http.max_fresh_age_sec = v;
+            }
+            if let Some(v) = h.rate_limit_rpm {
+                next.http.rate_limit_rpm = v;
+            }
+            if let Some(v) = h.rate_limit_burst {
+                next.http.rate_limit_burst = v;
+            }
+            if let Some(v) = h.max_sse_clients {
+                next.http.max_sse_clients = v;
+            }
+            if let Some(v) = h.manual_poll_cooldown_sec {
+                next.http.manual_poll_cooldown_sec = v;
+            }
+            if let Some(ref v) = h.default_currency_unit {
+                next.http.default_currency_unit = v.to_ascii_uppercase();
+            }
+            if let Some(v) = h.digest_hour {
+                next.http.digest_hour = v;
+            }
+        }
+
+        next.validate()?;
+        next.version = self.version.saturating_add(1);
+        Ok(next)
+    }
+
+    /// Apply a single-source patch (`PATCH /api/v1/admin/sources/{id}`).
+    pub fn apply_source_patch(
+        &self,
+        source_id: SourceId,
+        patch: &SourcePatch,
+    ) -> Result<Self, Vec<ValidationViolation>> {
+        let mut map = BTreeMap::new();
+        map.insert(source_id.as_str().to_owned(), patch.clone());
+        self.apply_patch(&RuntimeConfigPatch {
+            quality: None,
+            sources: Some(map),
+            storage: None,
+            http: None,
+        })
+    }
+}
+
+/// Partial JSON merge patch accepted by `PATCH /api/v1/admin/config`.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct RuntimeConfigPatch {
+    pub quality: Option<QualityPatch>,
+    pub sources: Option<BTreeMap<String, SourcePatch>>,
+    pub storage: Option<StoragePatch>,
+    pub http: Option<HttpPatch>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct QualityPatch {
+    pub dev_tolerance_pct: Option<f64>,
+    pub mad_multiplier: Option<f64>,
+    pub max_band_pct: Option<f64>,
+    pub max_stale_minutes: Option<i64>,
+    pub stale_warn_minutes: Option<i64>,
+    pub max_future_skew_minutes: Option<i64>,
+    pub max_spread_pct: Option<f64>,
+    pub min_trusted: Option<usize>,
+    pub blocklist: Option<Vec<String>>,
+    pub allowlist: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct SourcePatch {
+    pub enabled: Option<bool>,
+    pub poll_interval_sec: Option<u64>,
+    pub timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct StoragePatch {
+    pub snapshot_interval_min: Option<u64>,
+    pub retention_days: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct HttpPatch {
+    pub cache_max_age_sec: Option<u64>,
+    pub stale_while_revalidate_sec: Option<u64>,
+    pub max_fresh_age_sec: Option<i64>,
+    pub rate_limit_rpm: Option<u32>,
+    pub rate_limit_burst: Option<u32>,
+    pub max_sse_clients: Option<usize>,
+    pub manual_poll_cooldown_sec: Option<u64>,
+    pub default_currency_unit: Option<String>,
+    pub digest_hour: Option<u8>,
+}
+
+/// Immutable audit log entry persisted on every config change.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigAuditEntry {
+    pub id: i64,
+    pub version: u64,
+    pub changed_at_unix: i64,
+    pub changed_at_utc: String,
+    pub action: String,
+    pub actor_fingerprint: String,
+    pub patch_json: String,
+}
+
+fn check_f64(errs: &mut Vec<ValidationViolation>, field: &str, val: f64, min: f64, max: f64) {
+    if !val.is_finite() || val < min || val > max {
+        errs.push(ValidationViolation {
+            field: field.to_owned(),
+            reason: format!("must be finite and in range {min}..={max}"),
+        });
+    }
+}
+
+fn check_i64(errs: &mut Vec<ValidationViolation>, field: &str, val: i64, min: i64, max: i64) {
+    if !(min..=max).contains(&val) {
+        errs.push(ValidationViolation {
+            field: field.to_owned(),
+            reason: format!("must be in range {min}..={max}"),
+        });
+    }
+}
+
+fn check_u64(errs: &mut Vec<ValidationViolation>, field: &str, val: u64, min: u64, max: u64) {
+    if !(min..=max).contains(&val) {
+        errs.push(ValidationViolation {
+            field: field.to_owned(),
+            reason: format!("must be in range {min}..={max}"),
+        });
+    }
+}
+
+fn validate_list(errs: &mut Vec<ValidationViolation>, field: &str, list: &[String]) {
+    if list.len() > 200 {
+        errs.push(ValidationViolation {
+            field: field.to_owned(),
+            reason: "cannot exceed 200 entries".to_owned(),
+        });
+    }
+    if list.iter().any(|s| s.trim().is_empty() || s.len() > 64) {
+        errs.push(ValidationViolation {
+            field: field.to_owned(),
+            reason: "each entry must be 1..=64 bytes".to_owned(),
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_config_passes_validation() {
+        assert!(RuntimeConfig::default().validate().is_ok());
+    }
+
+    #[test]
+    fn rejects_self_ddos_and_out_of_bounds_knobs() {
+        let cfg = RuntimeConfig::default();
+        let bad = cfg.apply_source_patch(
+            SourceId::Nobitex,
+            &SourcePatch {
+                enabled: Some(true),
+                poll_interval_sec: Some(1), // Below hard min 15s!
+                timeout_ms: Some(100),      // Below hard min 1500ms!
+            },
+        );
+        assert!(bad.is_err());
+        if let Err(violations) = bad {
+            assert_eq!(violations.len(), 2);
+        }
+    }
+
+    #[test]
+    fn rejects_arbitrary_unknown_source_id() {
+        let cfg = RuntimeConfig::default();
+        let mut sources = BTreeMap::new();
+        sources.insert(
+            "http://169.254.169.254".to_owned(),
+            SourcePatch {
+                enabled: Some(true),
+                poll_interval_sec: Some(30),
+                timeout_ms: Some(5000),
+            },
+        );
+        let res = cfg.apply_patch(&RuntimeConfigPatch {
+            sources: Some(sources),
+            ..Default::default()
+        });
+        assert!(res.is_err());
+    }
+}
