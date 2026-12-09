@@ -579,6 +579,10 @@ pub struct CryptoAsset {
     pub low_24h_usd: f64,
 }
 
+const fn default_unit_multiplier() -> u32 {
+    1
+}
+
 /// Gold, coin, or fiat currency asset from `call.tgju.org/ajax.json`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TgjuAsset {
@@ -587,10 +591,16 @@ pub struct TgjuAsset {
     pub name_en: String,
     pub name_fa: String,
     pub category: AssetCategory,
-    /// Exact Toman integer price (for Iranian assets) or micro-USD for global gold `ons`.
+    /// Exact Toman integer price normalized to 1 unit (for Iranian assets).
     pub price_toman: Option<i64>,
+    /// Exact micro-Toman (`toman * 1_000_000`) preserving sub-Toman precision (`JPY`, `IQD`, `KRW`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub price_micro_toman: Option<i64>,
     pub price_rial: Option<i64>,
     pub price_usd: Option<f64>,
+    /// Raw upstream lot multiplier (`100` for TGJU `price_jpy`, `1` for all other keys).
+    #[serde(default = "default_unit_multiplier")]
+    pub unit_multiplier: u32,
     pub change_val: i64,
     pub change_pct: f64,
     pub updated_time: String,
@@ -601,6 +611,7 @@ pub struct TgjuAsset {
 #[serde(rename_all = "snake_case")]
 pub enum AssetCategory {
     Gold,
+    Coin,
     Fiat,
 }
 
