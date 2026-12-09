@@ -1,12 +1,15 @@
-//! Exhaustive RFC 9457 (`application/problem+json`) error catalog mapped to Axum responses.
-//!
-//! Guarantees zero internal stack traces or raw SQL errors ever leak to clients.
+//! Exhaustive RFC 9457 (`application/problem+json`) error catalog and strict
+//! `ApiJson`/`ApiQuery`/`ApiPath` extractors ensuring zero plain-text rejections.
 
+use axum::extract::{FromRequest, FromRequestParts, Path, Query, Request};
+use axum::http::request::Parts;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde::Serialize;
+use serde::de::DeserializeOwned;
 
 use crate::config::ValidationViolation;
+use crate::jalali::now_unix_secs;
 
 /// Machine-readable error codes published in RFC 9457 `error_code` and `docs/ERRORS.md`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
@@ -157,6 +160,7 @@ pub struct ProblemDetails {
 #[derive(Debug, Clone)]
 pub struct ApiError {
     pub code: ErrorCode,
+    pub status_override: Option<StatusCode>,
     pub detail: String,
     pub instance: String,
     pub trace_id: String,
@@ -173,6 +177,7 @@ impl ApiError {
     ) -> Self {
         Self {
             code,
+            status_override: None,
             detail: detail.into(),
             instance: instance.into(),
             trace_id: trace_id.into(),
@@ -182,7 +187,13 @@ impl ApiError {
     }
 
     #[must_use]
-    pub fn with_retry_after(mut self, secs: u64) -> Self {
+    pub const fn with_status(mut self, status: StatusCode) -> Self {
+        self.status_override = Some(status);
+        self
+    }
+
+    #[must_use]
+    pub const fn with_retry_after(mut self, secs: u64) -> Self {
         self.retry_after_sec = Some(secs);
         self
     }
@@ -196,7 +207,7 @@ impl ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        let status = self.code.status();
+        let status = self.status_override.unwrap_or_else(|| self.code.status());
         let slug = self.code.slug();
         let body = ProblemDetails {
             problem_type: format!(
@@ -223,11 +234,117 @@ impl IntoResponse for ApiError {
             header::CONTENT_TYPE,
             HeaderValue::from_static("application/problem+json; charset=utf-8"),
         );
+        // RFC 9110 §15.5.2: 401 Unauthorized MUST include WWW-Authenticate challenge header.
+        if status == StatusCode::UNAUTHORIZED {
+            res.headers_mut()
+                .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+        }
         if let Some(secs) = self.retry_after_sec
             && let Ok(val) = HeaderValue::from_str(&secs.to_string())
         {
             res.headers_mut().insert(header::RETRY_AFTER, val);
         }
         res
+    }
+}
+
+fn trace_from_parts(parts: &Parts) -> String {
+    parts
+        .headers
+        .get("x-request-id")
+        .and_then(|v| v.to_str().ok())
+        .map_or_else(|| format!("req_{}", now_unix_secs()), ToOwned::to_owned)
+}
+
+/// RFC 9457-compliant JSON extractor rejecting malformed JSON / wrong `Content-Type`
+/// as `application/problem+json` (never plain text).
+#[derive(Debug)]
+pub struct ApiJson<T>(pub T);
+
+impl<S, T> FromRequest<S> for ApiJson<T>
+where
+    S: Send + Sync,
+    T: DeserializeOwned,
+{
+    type Rejection = ApiError;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        let instance = req.uri().path().to_owned();
+        let trace_id = req
+            .headers()
+            .get("x-request-id")
+            .and_then(|v| v.to_str().ok())
+            .map_or_else(|| format!("req_{}", now_unix_secs()), ToOwned::to_owned);
+
+        match axum::Json::<T>::from_request(req, state).await {
+            Ok(axum::Json(val)) => Ok(Self(val)),
+            Err(rejection) => {
+                let st = rejection.status();
+                let code = if st == StatusCode::PAYLOAD_TOO_LARGE {
+                    ErrorCode::PayloadTooLarge
+                } else {
+                    ErrorCode::InvalidQueryParam
+                };
+                Err(ApiError::new(
+                    code,
+                    format!("Malformed or invalid JSON request body ({})", st.as_u16()),
+                    instance,
+                    trace_id,
+                )
+                .with_status(st))
+            }
+        }
+    }
+}
+
+/// RFC 9457-compliant Query extractor rejecting missing/invalid query params as `application/problem+json`.
+#[derive(Debug)]
+pub struct ApiQuery<T>(pub T);
+
+impl<S, T> FromRequestParts<S> for ApiQuery<T>
+where
+    S: Send + Sync,
+    T: DeserializeOwned,
+{
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        let instance = parts.uri.path().to_owned();
+        let trace_id = trace_from_parts(parts);
+        match Query::<T>::from_request_parts(parts, state).await {
+            Ok(Query(val)) => Ok(Self(val)),
+            Err(_) => Err(ApiError::new(
+                ErrorCode::InvalidQueryParam,
+                "Missing or malformed query parameter.",
+                instance,
+                trace_id,
+            )),
+        }
+    }
+}
+
+/// RFC 9457-compliant Path extractor rejecting malformed path params as `application/problem+json`.
+#[derive(Debug)]
+pub struct ApiPath<T>(pub T);
+
+impl<S, T> FromRequestParts<S> for ApiPath<T>
+where
+    S: Send + Sync,
+    T: DeserializeOwned + Send,
+{
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        let instance = parts.uri.path().to_owned();
+        let trace_id = trace_from_parts(parts);
+        match Path::<T>::from_request_parts(parts, state).await {
+            Ok(Path(val)) => Ok(Self(val)),
+            Err(_) => Err(ApiError::new(
+                ErrorCode::InvalidQueryParam,
+                "Malformed path parameter.",
+                instance,
+                trace_id,
+            )),
+        }
     }
 }
