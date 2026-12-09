@@ -285,10 +285,42 @@ pub fn to_ascii_digits(input: &str) -> String {
     out
 }
 
+/// Parse an RFC 3339 UTC timestamp (`YYYY-MM-DDTHH:MM:SS(.sss)?Z`) into Unix seconds.
+pub fn parse_rfc3339_utc_to_unix(raw: &str) -> Option<i64> {
+    let trimmed = raw.trim();
+    if trimmed.len() < 20 || !trimmed.ends_with('Z') {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    if bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || (bytes[10] != b'T' && bytes[10] != b' ')
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+    {
+        return None;
+    }
+    let date_part = trimmed.get(0..10)?;
+    if !is_valid_gregorian_day(date_part) {
+        return None;
+    }
+    let year: i32 = trimmed.get(0..4)?.parse().ok()?;
+    let month: u8 = trimmed.get(5..7)?.parse().ok()?;
+    let day: u8 = trimmed.get(8..10)?.parse().ok()?;
+    let hour: i64 = trimmed.get(11..13)?.parse().ok()?;
+    let minute: i64 = trimmed.get(14..16)?.parse().ok()?;
+    let second: i64 = trimmed.get(17..19)?.parse().ok()?;
+    if !(0..=23).contains(&hour) || !(0..=59).contains(&minute) || !(0..=60).contains(&second) {
+        return None;
+    }
+    let days = days_from_civil(year, month, day);
+    Some(days * 86_400 + hour * 3_600 + minute * 60 + second.min(59))
+}
+
 /// Normalize an exchange name into a canonical slug for deduplication and blocklist matching.
 ///
-/// Maps well-known Persian exchange names to their canonical English slugs so Tier-1 direct
-/// API connectors deduplicate cleanly against Tier-2 TGJU Persian rows.
+/// Maps well-known Persian exchange names and known TGJU URL typos to their canonical English
+/// slugs so Tier-1 direct API connectors deduplicate cleanly against Tier-2 TGJU rows.
 pub fn normalize_exchange_slug(raw: &str) -> String {
     let normalized = to_ascii_digits(raw);
     let compact: String = normalized
@@ -304,16 +336,23 @@ pub fn normalize_exchange_slug(raw: &str) -> String {
         "ompfinex" | "اوامپیفینکس" | "اوامپیافینکس" => "ompfinex".to_owned(),
         "ramzinex" | "رمزینکس" => "ramzinex".to_owned(),
         "tabdeal" | "تبدیل" => "tabdeal".to_owned(),
-        "abantether" | "آبانتتر" | "ابانتتر" => "abantether".to_owned(),
+        "abantether" | "abanetether" | "آبانتتر" | "ابانتتر" => {
+            "abantether".to_owned()
+        }
         "tetherland" | "تترلند" => "tetherland".to_owned(),
-        "bit24" | "بیت24" | "بیت۲۴" => "bit24".to_owned(),
+        "bit24" | "bit24pro" | "بیت24" | "بیت۲۴" => "bit24".to_owned(),
         "pooleno" | "پولنو" => "pooleno".to_owned(),
         "exir" | "اکسیر" => "exir".to_owned(),
-        "okex" | "okexchange" | "اوکی اکسچنج" | "اوکیاکسچنج" => {
-            "okexchange".to_owned()
+        "okex" | "okexchange" | "اوکیاکسچنج" => "okex".to_owned(),
+        "sarmayex" | "سرمایکس" | "سرمایهکس" | "سرمایهاکس" => {
+            "sarmayex".to_owned()
         }
-        "sarmayex" | "سرمایهکس" | "سرمایهاکس" => "sarmayex".to_owned(),
         "bitbarg" | "بیتبرگ" => "bitbarg".to_owned(),
+        "ariomex" | "ariomexex" | "آریومکس" => "ariomex".to_owned(),
+        "asacoin" | "asacoine" | "آساکوین" => "asacoin".to_owned(),
+        "aryaexchange" | "aryaexchangeexchange" | "آریااکسچنج" => {
+            "aryaexchange".to_owned()
+        }
         _ => compact,
     }
 }
@@ -358,5 +397,14 @@ mod tests {
         assert_eq!(normalize_exchange_slug("بیت\u{200c}پین"), "bitpin");
         assert_eq!(normalize_exchange_slug("او ام پی فینکس"), "ompfinex");
         assert_eq!(normalize_exchange_slug("پول نو"), "pooleno");
+        assert_eq!(normalize_exchange_slug("abanetether"), "abantether");
+        assert_eq!(normalize_exchange_slug("ok-ex"), "okex");
+        assert_eq!(normalize_exchange_slug("اوکی اکسچنج"), "okex");
+        assert_eq!(normalize_exchange_slug("سرمایکس"), "sarmayex");
+        assert_eq!(normalize_exchange_slug("ariomexex"), "ariomex");
+        assert_eq!(
+            parse_rfc3339_utc_to_unix("2026-12-08T15:42:00.123Z"),
+            Some(1_796_744_520)
+        );
     }
 }
