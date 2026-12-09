@@ -1,5 +1,5 @@
 //! Pluggable multi-tier market data sources (`Tier-1 Direct`, `Tier-2 Aggregator`,
-//! and `MarketFeed`) with pure-Rust `rustls` TLS and strict timeouts.
+//! and `MarketFeed`) with pure-Rust `rustls` TLS, strict bounded reads, and zero redirects.
 
 pub mod iran_direct;
 pub mod markets;
@@ -7,7 +7,7 @@ pub mod tgju_html;
 
 use std::time::Duration;
 
-use reqwest::Client;
+use reqwest::{Client, Response};
 use thiserror::Error;
 
 use crate::domain::{CryptoAsset, RawExchangeQuote, SourceId, TgjuAsset};
@@ -19,6 +19,12 @@ pub const USER_AGENT: &str = concat!(
     " (+https://github.com/FReak4L/usdtapi)"
 );
 
+/// Maximum decompressed JSON payload accepted from direct exchange APIs (`2 MiB`).
+pub const MAX_UPSTREAM_JSON_BYTES: usize = 2 * 1024 * 1024;
+
+/// Maximum decompressed HTML payload accepted from TGJU (`2 MiB`).
+pub const MAX_UPSTREAM_HTML_BYTES: usize = 2 * 1024 * 1024;
+
 /// Typed upstream fetch or parse failure.
 #[derive(Debug, Error)]
 pub enum SourceError {
@@ -29,6 +35,11 @@ pub enum SourceError {
     },
     #[error("HTTP status {status} from {source_id}")]
     HttpStatus { source_id: SourceId, status: u16 },
+    #[error("Upstream payload exceeded {limit_bytes} bytes for {source_id}")]
+    ResponseTooLarge {
+        source_id: SourceId,
+        limit_bytes: usize,
+    },
     #[error("Parse error for {source_id}: {message}")]
     Parse {
         source_id: SourceId,
@@ -38,7 +49,7 @@ pub enum SourceError {
     Empty { source_id: SourceId },
 }
 
-/// Outcome of polling an ETag-capable market feed.
+/// Outcome of polling an `ETag`-capable market feed.
 #[derive(Debug, Clone)]
 pub enum ConditionalFetch<T> {
     NotModified,
@@ -55,8 +66,8 @@ pub enum SourcePayload {
 
 /// Build the shared pure-`rustls` `reqwest::Client`.
 ///
-/// Honors optional `UPSTREAM_PROXY_URL` exclusively from process environment
-/// (never settable via Runtime Config API to eliminate SSRF).
+/// Disables automatic HTTP redirects (`Policy::none()`) to eliminate redirect-based SSRF,
+/// and honors optional `UPSTREAM_PROXY_URL` exclusively from process environment.
 pub fn build_http_client(upstream_proxy_url: Option<&str>) -> Result<Client, String> {
     let mut builder = Client::builder()
         .user_agent(USER_AGENT)
@@ -64,7 +75,7 @@ pub fn build_http_client(upstream_proxy_url: Option<&str>) -> Result<Client, Str
         .timeout(Duration::from_secs(10))
         .pool_max_idle_per_host(4)
         .gzip(true)
-        .redirect(reqwest::redirect::Policy::limited(2));
+        .redirect(reqwest::redirect::Policy::none());
 
     if let Some(proxy_url) = upstream_proxy_url
         && !proxy_url.trim().is_empty()
@@ -73,13 +84,48 @@ pub fn build_http_client(upstream_proxy_url: Option<&str>) -> Result<Client, Str
             .map_err(|e| format!("invalid UPSTREAM_PROXY_URL: {e}"))?;
         builder = builder.proxy(proxy);
     } else {
-        // Explicit no_proxy prevents unintended host env proxy leaks unless operator sets UPSTREAM_PROXY_URL.
         builder = builder.no_proxy();
     }
 
     builder
         .build()
         .map_err(|e| format!("failed to build rustls HTTP client: {e}"))
+}
+
+/// Read an upstream HTTP body with a strict decompressed byte cap, defeating
+/// gzip decompression bombs and OOM `DoS` from malicious or misbehaving upstreams.
+pub async fn read_bounded_text(
+    mut res: Response,
+    source_id: SourceId,
+    max_bytes: usize,
+) -> Result<String, SourceError> {
+    if let Some(cl) = res.content_length()
+        && cl > max_bytes as u64
+    {
+        return Err(SourceError::ResponseTooLarge {
+            source_id,
+            limit_bytes: max_bytes,
+        });
+    }
+
+    let mut buf = Vec::with_capacity(max_bytes.min(64 * 1024));
+    while let Some(chunk) = res.chunk().await.map_err(|e| SourceError::Transport {
+        source_id,
+        message: e.to_string(),
+    })? {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(SourceError::ResponseTooLarge {
+                source_id,
+                limit_bytes: max_bytes,
+            });
+        }
+        buf.extend_from_slice(&chunk);
+    }
+
+    String::from_utf8(buf).map_err(|e| SourceError::Parse {
+        source_id,
+        message: format!("invalid UTF-8 body: {e}"),
+    })
 }
 
 /// Dispatch a fetch for any built-in allowlisted [`SourceId`].
