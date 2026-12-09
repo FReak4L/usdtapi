@@ -12,8 +12,9 @@
 //! - Prunes `daily` and old `runtime_config` rows, logs `wal_checkpoint(TRUNCATE)` stats,
 //!   and cleanly checkpoints + joins the writer thread on [`Store::shutdown`] (`CR-M12`, `CR-M13`).
 
+use std::collections::HashMap;
 use std::path::Path;
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 use std::thread::JoinHandle;
 
 use rusqlite::{Connection, OptionalExtension, params};
@@ -74,6 +75,10 @@ enum DbCmd {
         reply: oneshot::Sender<Result<Vec<PriceSample>, StorageError>>,
     },
     ListAlerts(oneshot::Sender<Result<Vec<AlertRule>, StorageError>>),
+    GetAlert {
+        id: i64,
+        reply: oneshot::Sender<Result<Option<AlertRule>, StorageError>>,
+    },
     CreateAlert {
         req: CreateAlertRequest,
         validated_webhook: Option<String>,
@@ -84,7 +89,8 @@ enum DbCmd {
         reply: oneshot::Sender<Result<bool, StorageError>>,
     },
     EvaluateAlerts {
-        stats: UsdtStats,
+        stats: Option<UsdtStats>,
+        asset_prices: HashMap<String, i64>,
         now_unix: i64,
         reply: oneshot::Sender<Result<Vec<TriggeredAlert>, StorageError>>,
     },
@@ -96,11 +102,24 @@ enum DbCmd {
     Shutdown(oneshot::Sender<()>),
 }
 
+/// Lightweight in-memory alert watermark used to skip idle SQLite transactions
+/// when no active alert threshold has been crossed.
+#[derive(Debug, Clone)]
+struct AlertWatermark {
+    asset: String,
+    metric: AlertMetric,
+    direction: AlertDirection,
+    target_toman: i64,
+    cooldown_sec: i64,
+    last_fired_unix: Option<i64>,
+}
+
 /// Cloneable async handle to the single-writer SQLite WAL actor.
 #[derive(Debug, Clone)]
 pub struct Store {
     tx: mpsc::Sender<DbCmd>,
     join_handle: Arc<StdMutex<Option<JoinHandle<()>>>>,
+    watermarks: Arc<StdRwLock<Vec<AlertWatermark>>>,
 }
 
 impl Store {
@@ -121,16 +140,57 @@ impl Store {
         };
         configure_and_migrate(&conn)?;
 
+        let initial_wm = load_active_watermarks(&conn).unwrap_or_default();
+        let watermarks = Arc::new(StdRwLock::new(initial_wm));
+        let wm_writer = Arc::clone(&watermarks);
+
         let (tx, rx) = mpsc::channel::<DbCmd>(256);
         let handle = std::thread::Builder::new()
             .name("usdtapi-sqlite-writer".to_owned())
-            .spawn(move || writer_loop(conn, rx))
+            .spawn(move || writer_loop(conn, rx, &wm_writer))
             .map_err(|_| StorageError::Closed)?;
 
         Ok(Self {
             tx,
             join_handle: Arc::new(StdMutex::new(Some(handle))),
+            watermarks,
         })
+    }
+
+    /// Fast lock-free-friendly O(rules) RAM pre-filter returning `true` ONLY when at least one
+    /// active alert threshold is currently crossed and out of cooldown (avoids idle SQLite writes).
+    pub fn any_watermark_crossed(
+        &self,
+        stats: Option<&UsdtStats>,
+        asset_prices: &HashMap<String, i64>,
+        now_unix: i64,
+    ) -> bool {
+        let Ok(guard) = self.watermarks.read() else {
+            return true;
+        };
+        if guard.is_empty() {
+            return false;
+        }
+        for wm in guard.iter() {
+            if let Some(last) = wm.last_fired_unix
+                && now_unix.saturating_sub(last) < wm.cooldown_sec
+            {
+                continue;
+            }
+            let observed = if wm.asset == "USDT" {
+                stats
+                    .filter(|s| s.quorum_ok)
+                    .and_then(|s| wm.metric.extract(s))
+            } else {
+                asset_prices.get(&wm.asset).copied().filter(|&p| p > 0)
+            };
+            if let Some(obs) = observed
+                && wm.direction.matches(obs, wm.target_toman)
+            {
+                return true;
+            }
+        }
+        false
     }
 
     /// Gracefully flush/checkpoint WAL and join the writer OS thread before process exit.
@@ -246,6 +306,13 @@ impl Store {
         rx.await.map_err(|_| StorageError::Closed)?
     }
 
+    /// Fetch a single persisted alert rule by ID.
+    pub async fn get_alert(&self, id: i64) -> Result<Option<AlertRule>, StorageError> {
+        let (reply, rx) = oneshot::channel();
+        self.send(DbCmd::GetAlert { id, reply }).await?;
+        rx.await.map_err(|_| StorageError::Closed)?
+    }
+
     /// Create a new alert rule.
     pub async fn create_alert(
         &self,
@@ -269,15 +336,27 @@ impl Store {
         rx.await.map_err(|_| StorageError::Closed)?
     }
 
-    /// Atomically evaluate active crossing alerts inside a single SQLite transaction.
+    /// Backwards-compatible USDT-only alert evaluation wrapper.
     pub async fn evaluate_alerts(
         &self,
         stats: UsdtStats,
         now_unix: i64,
     ) -> Result<Vec<TriggeredAlert>, StorageError> {
+        self.evaluate_snapshot_alerts(Some(stats), HashMap::new(), now_unix)
+            .await
+    }
+
+    /// Atomically evaluate active USDT and multi-asset crossing alerts inside SQLite.
+    pub async fn evaluate_snapshot_alerts(
+        &self,
+        stats: Option<UsdtStats>,
+        asset_prices: HashMap<String, i64>,
+        now_unix: i64,
+    ) -> Result<Vec<TriggeredAlert>, StorageError> {
         let (reply, rx) = oneshot::channel();
         self.send(DbCmd::EvaluateAlerts {
             stats,
+            asset_prices,
             now_unix,
             reply,
         })
@@ -351,6 +430,7 @@ fn configure_and_migrate(conn: &Connection) -> Result<(), StorageError> {
         CREATE TABLE IF NOT EXISTS alerts (
             id              INTEGER PRIMARY KEY AUTOINCREMENT,
             label           TEXT    NOT NULL,
+            asset           TEXT    NOT NULL DEFAULT 'USDT',
             metric          TEXT    NOT NULL,
             direction       TEXT    NOT NULL,
             target_toman    INTEGER NOT NULL,
@@ -364,10 +444,50 @@ fn configure_and_migrate(conn: &Connection) -> Result<(), StorageError> {
         CREATE INDEX IF NOT EXISTS idx_alerts_active ON alerts(active);
         ",
     )?;
+    // Idempotent online column migration for pre-v0.3.0 databases lacking `alerts.asset`.
+    let _ = conn.execute(
+        "ALTER TABLE alerts ADD COLUMN asset TEXT NOT NULL DEFAULT 'USDT'",
+        [],
+    );
     Ok(())
 }
 
-fn writer_loop(mut conn: Connection, mut rx: mpsc::Receiver<DbCmd>) {
+fn load_active_watermarks(conn: &Connection) -> Result<Vec<AlertWatermark>, StorageError> {
+    let mut stmt = conn.prepare(
+        "SELECT asset, metric, direction, target_toman, cooldown_sec, last_fired_unix
+         FROM alerts WHERE active = 1",
+    )?;
+    let rows = stmt
+        .query_map([], |r| {
+            let asset: String = r.get(0)?;
+            let metric_str: String = r.get(1)?;
+            let dir_str: String = r.get(2)?;
+            Ok(AlertWatermark {
+                asset: asset.to_ascii_uppercase(),
+                metric: AlertMetric::parse(&metric_str).unwrap_or(AlertMetric::Median),
+                direction: AlertDirection::parse(&dir_str).unwrap_or(AlertDirection::Above),
+                target_toman: r.get(3)?,
+                cooldown_sec: r.get(4)?,
+                last_fired_unix: r.get(5)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+fn refresh_watermarks(conn: &Connection, watermarks: &StdRwLock<Vec<AlertWatermark>>) {
+    if let Ok(fresh) = load_active_watermarks(conn)
+        && let Ok(mut guard) = watermarks.write()
+    {
+        *guard = fresh;
+    }
+}
+
+fn writer_loop(
+    mut conn: Connection,
+    mut rx: mpsc::Receiver<DbCmd>,
+    watermarks: &StdRwLock<Vec<AlertWatermark>>,
+) {
     while let Some(cmd) = rx.blocking_recv() {
         match cmd {
             DbCmd::Ping(reply) => {
@@ -421,22 +541,38 @@ fn writer_loop(mut conn: Connection, mut rx: mpsc::Receiver<DbCmd>) {
             DbCmd::ListAlerts(reply) => {
                 let _ = reply.send(db_list_alerts(&conn));
             }
+            DbCmd::GetAlert { id, reply } => {
+                let _ = reply.send(db_get_alert(&conn, id));
+            }
             DbCmd::CreateAlert {
                 req,
                 validated_webhook,
                 reply,
             } => {
-                let _ = reply.send(db_create_alert(&conn, &req, validated_webhook));
+                let res = db_create_alert(&conn, &req, validated_webhook);
+                if res.is_ok() {
+                    refresh_watermarks(&conn, watermarks);
+                }
+                let _ = reply.send(res);
             }
             DbCmd::DeleteAlert { id, reply } => {
-                let _ = reply.send(db_delete_alert(&conn, id));
+                let res = db_delete_alert(&conn, id);
+                if matches!(res, Ok(true)) {
+                    refresh_watermarks(&conn, watermarks);
+                }
+                let _ = reply.send(res);
             }
             DbCmd::EvaluateAlerts {
                 stats,
+                asset_prices,
                 now_unix,
                 reply,
             } => {
-                let _ = reply.send(db_evaluate_alerts(&mut conn, &stats, now_unix));
+                let res = db_evaluate_alerts(&mut conn, stats.as_ref(), &asset_prices, now_unix);
+                if matches!(res, Ok(ref fired) if !fired.is_empty()) {
+                    refresh_watermarks(&conn, watermarks);
+                }
+                let _ = reply.send(res);
             }
             DbCmd::PruneAndCheckpoint {
                 retention_days,
@@ -716,31 +852,47 @@ fn map_sample_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<PriceSample> {
 
 fn db_list_alerts(conn: &Connection) -> Result<Vec<AlertRule>, StorageError> {
     let mut stmt = conn.prepare(
-        "SELECT id, label, metric, direction, target_toman, one_shot, cooldown_sec, active, webhook_url, created_at_unix, last_fired_unix
+        "SELECT id, label, asset, metric, direction, target_toman, one_shot, cooldown_sec, active, webhook_url, created_at_unix, last_fired_unix
          FROM alerts ORDER BY id DESC LIMIT 200",
     )?;
     let rows = stmt
-        .query_map([], |r| {
-            let metric_str: String = r.get(2)?;
-            let dir_str: String = r.get(3)?;
-            let created: i64 = r.get(9)?;
-            Ok(AlertRule {
-                id: r.get(0)?,
-                label: r.get(1)?,
-                metric: AlertMetric::parse(&metric_str).unwrap_or(AlertMetric::Median),
-                direction: AlertDirection::parse(&dir_str).unwrap_or(AlertDirection::Above),
-                target_toman: r.get(4)?,
-                one_shot: r.get::<_, i64>(5)? != 0,
-                cooldown_sec: r.get(6)?,
-                active: r.get::<_, i64>(7)? != 0,
-                webhook_url: r.get(8)?,
-                created_at_unix: created,
-                created_at_utc: format_rfc3339_utc(created),
-                last_fired_unix: r.get(10)?,
-            })
-        })?
+        .query_map([], map_alert_row)?
         .collect::<Result<Vec<_>, _>>()?;
     Ok(rows)
+}
+
+fn db_get_alert(conn: &Connection, id: i64) -> Result<Option<AlertRule>, StorageError> {
+    let row = conn
+        .query_row(
+            "SELECT id, label, asset, metric, direction, target_toman, one_shot, cooldown_sec, active, webhook_url, created_at_unix, last_fired_unix
+             FROM alerts WHERE id = ?1",
+            params![id],
+            map_alert_row,
+        )
+        .optional()?;
+    Ok(row)
+}
+
+fn map_alert_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AlertRule> {
+    let asset: String = r.get(2)?;
+    let metric_str: String = r.get(3)?;
+    let dir_str: String = r.get(4)?;
+    let created: i64 = r.get(10)?;
+    Ok(AlertRule {
+        id: r.get(0)?,
+        label: r.get(1)?,
+        asset: asset.to_ascii_uppercase(),
+        metric: AlertMetric::parse(&metric_str).unwrap_or(AlertMetric::Median),
+        direction: AlertDirection::parse(&dir_str).unwrap_or(AlertDirection::Above),
+        target_toman: r.get(5)?,
+        one_shot: r.get::<_, i64>(6)? != 0,
+        cooldown_sec: r.get(7)?,
+        active: r.get::<_, i64>(8)? != 0,
+        webhook_url: r.get(9)?,
+        created_at_unix: created,
+        created_at_utc: format_rfc3339_utc(created),
+        last_fired_unix: r.get(11)?,
+    })
 }
 
 fn db_create_alert(
@@ -749,20 +901,28 @@ fn db_create_alert(
     validated_webhook: Option<String>,
 ) -> Result<AlertRule, StorageError> {
     let now = now_unix_secs();
+    let asset = {
+        let trimmed = req.asset.trim().to_ascii_uppercase();
+        if trimmed.is_empty() {
+            "USDT".to_owned()
+        } else {
+            trimmed
+        }
+    };
     let label = req
         .label
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or("USDT Alert")
-        .to_owned();
+        .map_or_else(|| format!("{asset} Alert"), ToOwned::to_owned);
     let cooldown = req.cooldown_sec.clamp(30, 86_400);
 
     conn.execute(
-        "INSERT INTO alerts (label, metric, direction, target_toman, one_shot, cooldown_sec, active, webhook_url, created_at_unix)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7, ?8)",
+        "INSERT INTO alerts (label, asset, metric, direction, target_toman, one_shot, cooldown_sec, active, webhook_url, created_at_unix)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, ?8, ?9)",
         params![
             label,
+            asset,
             req.metric.as_str(),
             req.direction.as_str(),
             req.target_toman,
@@ -776,6 +936,7 @@ fn db_create_alert(
     Ok(AlertRule {
         id,
         label,
+        asset,
         metric: req.metric,
         direction: req.direction,
         target_toman: req.target_toman,
@@ -796,44 +957,30 @@ fn db_delete_alert(conn: &Connection, id: i64) -> Result<bool, StorageError> {
 
 fn db_evaluate_alerts(
     conn: &mut Connection,
-    stats: &UsdtStats,
+    stats: Option<&UsdtStats>,
+    asset_prices: &HashMap<String, i64>,
     now_unix: i64,
 ) -> Result<Vec<TriggeredAlert>, StorageError> {
-    if !stats.quorum_ok {
-        return Ok(Vec::new());
-    }
-
     let tx = conn.transaction()?;
     let active_rules: Vec<AlertRule> = {
         let mut stmt = tx.prepare(
-            "SELECT id, label, metric, direction, target_toman, one_shot, cooldown_sec, active, webhook_url, created_at_unix, last_fired_unix
+            "SELECT id, label, asset, metric, direction, target_toman, one_shot, cooldown_sec, active, webhook_url, created_at_unix, last_fired_unix
              FROM alerts WHERE active = 1",
         )?;
-        stmt.query_map([], |r| {
-            let metric_str: String = r.get(2)?;
-            let dir_str: String = r.get(3)?;
-            let created: i64 = r.get(9)?;
-            Ok(AlertRule {
-                id: r.get(0)?,
-                label: r.get(1)?,
-                metric: AlertMetric::parse(&metric_str).unwrap_or(AlertMetric::Median),
-                direction: AlertDirection::parse(&dir_str).unwrap_or(AlertDirection::Above),
-                target_toman: r.get(4)?,
-                one_shot: r.get::<_, i64>(5)? != 0,
-                cooldown_sec: r.get(6)?,
-                active: true,
-                webhook_url: r.get(8)?,
-                created_at_unix: created,
-                created_at_utc: format_rfc3339_utc(created),
-                last_fired_unix: r.get(10)?,
-            })
-        })?
-        .collect::<Result<Vec<_>, _>>()?
+        stmt.query_map([], map_alert_row)?
+            .collect::<Result<Vec<_>, _>>()?
     };
 
     let mut triggered = Vec::new();
     for rule in active_rules {
-        let Some(observed) = rule.metric.extract(stats) else {
+        let observed = if rule.asset == "USDT" {
+            stats
+                .filter(|s| s.quorum_ok)
+                .and_then(|s| rule.metric.extract(s))
+        } else {
+            asset_prices.get(&rule.asset).copied().filter(|&p| p > 0)
+        };
+        let Some(observed) = observed else {
             continue;
         };
         if !rule.direction.matches(observed, rule.target_toman) {
@@ -854,6 +1001,7 @@ fn db_evaluate_alerts(
         triggered.push(TriggeredAlert {
             alert_id: rule.id,
             label: rule.label,
+            asset: rule.asset,
             metric: rule.metric,
             direction: rule.direction,
             target_toman: rule.target_toman,
@@ -974,6 +1122,7 @@ mod tests {
         if let Ok(store) = store {
             let req = CreateAlertRequest {
                 label: Some("Breakout 300k".to_owned()),
+                asset: "USDT".to_owned(),
                 metric: AlertMetric::Median,
                 direction: AlertDirection::Above,
                 target_toman: 300_000,
@@ -983,12 +1132,50 @@ mod tests {
             };
             assert!(store.create_alert(req, None).await.is_ok());
 
+            // In-memory watermark pre-filter returns false below threshold and true at/above threshold!
+            let empty_prices = HashMap::new();
+            assert!(!store.any_watermark_crossed(
+                Some(&sample_stats(295_000)),
+                &empty_prices,
+                1_796_760_000
+            ));
+            assert!(store.any_watermark_crossed(
+                Some(&sample_stats(301_000)),
+                &empty_prices,
+                1_796_760_000
+            ));
+
             let t1 = store
                 .evaluate_alerts(sample_stats(301_000), 1_796_760_000)
                 .await;
             assert!(t1.is_ok());
             if let Ok(fired) = t1 {
                 assert_eq!(fired.len(), 1);
+            }
+
+            // Multi-asset alert (GERAM18 >= 26,000,000) fires even without USDT!
+            let gold_req = CreateAlertRequest {
+                label: Some("Gold 26M".to_owned()),
+                asset: "GERAM18".to_owned(),
+                metric: AlertMetric::Median,
+                direction: AlertDirection::Above,
+                target_toman: 26_000_000,
+                one_shot: true,
+                cooldown_sec: 300,
+                webhook_url: None,
+            };
+            assert!(store.create_alert(gold_req, None).await.is_ok());
+            let mut prices = HashMap::new();
+            prices.insert("GERAM18".to_owned(), 26_500_000);
+            assert!(store.any_watermark_crossed(None, &prices, 1_796_760_020));
+            let g_fired = store
+                .evaluate_snapshot_alerts(None, prices, 1_796_760_020)
+                .await;
+            assert!(g_fired.is_ok());
+            if let Ok(fired) = g_fired {
+                assert_eq!(fired.len(), 1);
+                assert_eq!(fired[0].asset, "GERAM18");
+                assert_eq!(fired[0].observed_toman, 26_500_000);
             }
 
             let t2 = store
