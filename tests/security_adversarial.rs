@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
-use tokio::sync::{Mutex, RwLock, broadcast, watch};
+use tokio::sync::{Mutex, broadcast, watch};
 use tower::ServiceExt;
 
 use usdtapi::api::AppState;
@@ -41,6 +41,7 @@ fn build_sec_app(admin_key: Option<&str>, burst: u32) -> axum::Router {
     let (_shutdown_tx, shutdown_rx) = watch::channel(false);
     let (poller_settings_tx, poller_settings_rx) =
         watch::channel(Arc::new(runtime_cfg.to_poller_settings()));
+    let (config_tx, config_rx) = watch::channel(Arc::new(runtime_cfg));
     let client = build_http_client(None).expect("client");
     let poller = Arc::new(MarketPoller::new(
         client,
@@ -65,7 +66,8 @@ fn build_sec_app(admin_key: Option<&str>, burst: u32) -> axum::Router {
         snapshot_rx,
         event_tx,
         shutdown_rx,
-        config: Arc::new(RwLock::new(runtime_cfg)),
+        config_rx,
+        config_tx,
         config_write_lock: Arc::new(Mutex::new(())),
         poller_settings_tx,
         rate_limiter: Arc::new(RateLimiter::new()),

@@ -11,7 +11,7 @@ pub mod stream;
 
 use std::sync::Arc;
 
-use tokio::sync::{Mutex, RwLock, broadcast, watch};
+use tokio::sync::{Mutex, broadcast, watch};
 
 use crate::api::metrics::MetricsRegistry;
 use crate::api::ratelimit::RateLimiter;
@@ -29,7 +29,10 @@ pub struct AppState {
     pub snapshot_rx: watch::Receiver<Arc<MarketSnapshot>>,
     pub event_tx: broadcast::Sender<MarketStreamEvent>,
     pub shutdown_rx: watch::Receiver<bool>,
-    pub config: Arc<RwLock<RuntimeConfig>>,
+    /// Lock-free zero-clone reader for active [`RuntimeConfig`].
+    pub config_rx: watch::Receiver<Arc<RuntimeConfig>>,
+    /// Publisher channel paired with [`Self::config_rx`] (mutated strictly under `config_write_lock`).
+    pub config_tx: watch::Sender<Arc<RuntimeConfig>>,
     /// Serializes all Runtime Config mutations (patch/reset/rollback/source) across SQLite & RAM.
     pub config_write_lock: Arc<Mutex<()>>,
     pub poller_settings_tx: watch::Sender<Arc<PollerSettings>>,

@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
-use tokio::sync::{Mutex, RwLock, broadcast, watch};
+use tokio::sync::{Mutex, broadcast, watch};
 use tower::ServiceExt;
 
 use usdtapi::api::AppState;
@@ -34,6 +34,7 @@ fn build_test_app_full(
     Store,
     Arc<MetricsRegistry>,
     watch::Sender<bool>,
+    watch::Sender<Arc<MarketSnapshot>>,
 ) {
     let now = now_unix_secs();
     let store = Store::open(":memory:").expect("in-memory sqlite");
@@ -97,11 +98,14 @@ fn build_test_app_full(
     let usdt_snap = evaluate_usdt_quotes(raw_quotes, &QualityParams::default(), now, None);
     let snap = MarketSnapshot {
         version: 1,
+        usdt_version: 1,
+        crypto_version: 1,
+        tgju_version: 1,
         fetched_at_unix: now,
         fetched_at_utc: format_rfc3339_utc(now),
         fetched_at_jalali: format_jalali_tehran(now),
-        usdt: Some(usdt_snap),
-        crypto: vec![CryptoAsset {
+        usdt: Some(Arc::new(usdt_snap)),
+        crypto: Arc::from([CryptoAsset {
             symbol: "BTC".to_owned(),
             name: "Bitcoin".to_owned(),
             name_fa: "بیت‌کوین".to_owned(),
@@ -112,8 +116,8 @@ fn build_test_app_full(
             change_24h_pct: 0.5,
             high_24h_usd: 51_000.0,
             low_24h_usd: 49_000.0,
-        }],
-        gold: vec![TgjuAsset {
+        }]),
+        gold: Arc::from([TgjuAsset {
             key: "geram18".to_owned(),
             symbol: "GERAM18".to_owned(),
             name_en: "18K Gold Gram".to_owned(),
@@ -125,8 +129,8 @@ fn build_test_app_full(
             change_val: 120_000,
             change_pct: 0.46,
             updated_time: "19:00".to_owned(),
-        }],
-        fiat: vec![TgjuAsset {
+        }]),
+        fiat: Arc::from([TgjuAsset {
             key: "price_dollar_rl".to_owned(),
             symbol: "USD".to_owned(),
             name_en: "US Dollar".to_owned(),
@@ -138,8 +142,8 @@ fn build_test_app_full(
             change_val: 1_000,
             change_pct: 0.34,
             updated_time: "19:00".to_owned(),
-        }],
-        sources: vec![
+        }]),
+        sources: Arc::from([
             SourceHealth {
                 id: SourceId::Nobitex,
                 tier: SourceTier::Tier1Direct,
@@ -172,7 +176,7 @@ fn build_test_app_full(
                 etag_hits: 7,
                 next_retry_unix: None,
             },
-        ],
+        ]),
     };
 
     let (snapshot_tx, snapshot_rx) = watch::channel(Arc::new(snap));
@@ -180,10 +184,11 @@ fn build_test_app_full(
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let (poller_settings_tx, poller_settings_rx) =
         watch::channel(Arc::new(runtime_cfg.to_poller_settings()));
+    let (config_tx, config_rx) = watch::channel(Arc::new(runtime_cfg));
     let client = build_http_client(None).expect("reqwest client");
     let poller = Arc::new(MarketPoller::new(
         client,
-        snapshot_tx,
+        snapshot_tx.clone(),
         event_tx.clone(),
         poller_settings_rx,
     ));
@@ -207,18 +212,25 @@ fn build_test_app_full(
         snapshot_rx,
         event_tx,
         shutdown_rx,
-        config: Arc::new(RwLock::new(runtime_cfg)),
+        config_rx,
+        config_tx,
         config_write_lock: Arc::new(Mutex::new(())),
         poller_settings_tx,
         rate_limiter: Arc::new(RateLimiter::new()),
         metrics: Arc::clone(&metrics),
     };
 
-    (build_router(state), store, metrics, shutdown_tx)
+    (
+        build_router(state),
+        store,
+        metrics,
+        shutdown_tx,
+        snapshot_tx,
+    )
 }
 
 fn build_test_app(admin_key: Option<&str>) -> (axum::Router, Store) {
-    let (app, store, _metrics, _shutdown_tx) = build_test_app_full(admin_key);
+    let (app, store, _metrics, _shutdown_tx, _snap_tx) = build_test_app_full(admin_key);
     (app, store)
 }
 
@@ -356,7 +368,7 @@ async fn exchanges_pagination_top_convert_markets_and_metrics_work() {
 async fn prometheus_metrics_are_contiguous_have_help_type_and_no_429_double_count() {
     use std::collections::HashSet;
 
-    let (app, _store, metrics, _shutdown) = build_test_app_full(None);
+    let (app, _store, metrics, _shutdown, _snap_tx) = build_test_app_full(None);
     metrics.observe_http(429, 0.012);
 
     let res = app
@@ -588,7 +600,7 @@ async fn sse_stream_terminates_cleanly_on_shutdown_and_decrements_clients() {
     use std::sync::atomic::Ordering;
     use std::time::Duration;
 
-    let (app, _store, metrics, shutdown_tx) = build_test_app_full(None);
+    let (app, _store, metrics, shutdown_tx, _snap_tx) = build_test_app_full(None);
 
     let res = app
         .oneshot(Request::get("/api/v1/stream").body(Body::empty()).unwrap())
@@ -610,4 +622,63 @@ async fn sse_stream_terminates_cleanly_on_shutdown_and_decrements_clients() {
     let text = String::from_utf8(bytes.to_vec()).unwrap();
     assert!(text.contains("event: snapshot"));
     assert_eq!(metrics.sse_active_clients.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn domain_scoped_etag_survives_unrelated_domain_updates() {
+    let (app, _store, _metrics, _shutdown, snap_tx) = build_test_app_full(None);
+
+    let g1 = app
+        .clone()
+        .oneshot(
+            Request::get("/api/v1/markets/gold")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(g1.status(), StatusCode::OK);
+    let gold_etag = g1
+        .headers()
+        .get(header::ETAG)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+
+    // Advance ONLY global version + usdt_version (TGJU gold/fiat unchanged).
+    let mut updated = (**snap_tx.borrow()).clone();
+    updated.version += 1;
+    updated.usdt_version += 1;
+    let _ = snap_tx.send(Arc::new(updated));
+
+    // Gold ETag MUST still return 304 Not Modified!
+    let g2 = app
+        .clone()
+        .oneshot(
+            Request::get("/api/v1/markets/gold")
+                .header(header::IF_NONE_MATCH, &gold_etag)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(g2.status(), StatusCode::NOT_MODIFIED);
+
+    // Advance tgju_version -> Gold ETag MUST now return 200 OK with fresh ETag.
+    let mut updated2 = (**snap_tx.borrow()).clone();
+    updated2.version += 1;
+    updated2.tgju_version += 1;
+    let _ = snap_tx.send(Arc::new(updated2));
+
+    let g3 = app
+        .oneshot(
+            Request::get("/api/v1/markets/gold")
+                .header(header::IF_NONE_MATCH, &gold_etag)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(g3.status(), StatusCode::OK);
 }

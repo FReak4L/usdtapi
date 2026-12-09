@@ -15,7 +15,9 @@ use crate::api::error::{ApiError, ApiJson, ApiPath, ApiQuery, ErrorCode};
 use crate::api::stream::subscribe_sse;
 use crate::config::{RuntimeConfig, RuntimeConfigPatch, SourcePatch, ValidationViolation};
 use crate::convert::{ConversionMetric, ConvertError, convert_assets};
-use crate::domain::{DataFreshness, MarketSnapshot, QuoteFlag, SourceId, TrustedExchange};
+use crate::domain::{
+    DataFreshness, MarketSnapshot, QuoteFlag, SnapshotDomain, SourceId, TrustedExchange,
+};
 use crate::jalali::{
     format_jalali_tehran, format_rfc3339_utc, is_valid_gregorian_day, now_unix_secs,
 };
@@ -96,10 +98,21 @@ fn fnv1a_64(input: &str) -> u64 {
     hash
 }
 
-fn scoped_weak_etag(scope: &str, snap: &MarketSnapshot, cfg: &RuntimeConfig) -> String {
-    let base = snap.etag();
-    let combined = format!("{scope}|{}|cfg{}", base, cfg.version);
-    format!("W/\"v{}-{:016x}\"", snap.version, fnv1a_64(&combined))
+fn scoped_weak_etag(
+    scope: &str,
+    domain: SnapshotDomain,
+    snap: &MarketSnapshot,
+    cfg: &RuntimeConfig,
+) -> String {
+    let base = snap.domain_etag(domain);
+    let dom_ver = match domain {
+        SnapshotDomain::All => snap.version,
+        SnapshotDomain::Usdt => snap.usdt_version,
+        SnapshotDomain::Crypto => snap.crypto_version,
+        SnapshotDomain::Tgju => snap.tgju_version,
+    };
+    let combined = format!("{scope}|{base}|cfg{}", cfg.version);
+    format!("W/\"v{dom_ver}-{:016x}\"", fnv1a_64(&combined))
 }
 
 fn attach_cache_and_freshness_headers(
@@ -157,12 +170,13 @@ fn etag_matches(req_headers: &HeaderMap, etag: &str) -> bool {
 
 fn json_with_scoped_etag<T: Serialize>(
     scope: &str,
+    domain: SnapshotDomain,
     req_headers: &HeaderMap,
     snap: &MarketSnapshot,
     cfg: &RuntimeConfig,
     payload: &T,
 ) -> Response {
-    let etag = scoped_weak_etag(scope, snap, cfg);
+    let etag = scoped_weak_etag(scope, domain, snap, cfg);
     if etag_matches(req_headers, &etag) {
         let mut res = StatusCode::NOT_MODIFIED.into_response();
         attach_cache_and_freshness_headers(res.headers_mut(), &etag, snap, cfg);
@@ -185,7 +199,7 @@ pub async fn get_usdt(
 ) -> Result<Response, ApiError> {
     let trace_id = request_trace_id(&req_headers);
     let snap = state.snapshot_rx.borrow().clone();
-    let cfg = state.config.read().await.clone();
+    let cfg = state.config_rx.borrow().clone();
 
     let Some(ref usdt) = snap.usdt else {
         return Err(ApiError::new(
@@ -223,6 +237,7 @@ pub async fn get_usdt(
     };
     Ok(json_with_scoped_etag(
         "usdt",
+        SnapshotDomain::Usdt,
         &req_headers,
         &snap,
         &cfg,
@@ -249,7 +264,7 @@ pub async fn get_usdt_exchanges(
 ) -> Result<Response, ApiError> {
     let trace_id = request_trace_id(&req_headers);
     let snap = state.snapshot_rx.borrow().clone();
-    let cfg = state.config.read().await.clone();
+    let cfg = state.config_rx.borrow().clone();
 
     let limit = query.limit.unwrap_or(25);
     if !(1..=100).contains(&limit) {
@@ -366,6 +381,7 @@ pub async fn get_usdt_exchanges(
     };
     Ok(json_with_scoped_etag(
         &scope,
+        SnapshotDomain::Usdt,
         &req_headers,
         &snap,
         &cfg,
@@ -396,7 +412,7 @@ pub async fn get_usdt_top(
     }
 
     let snap = state.snapshot_rx.borrow().clone();
-    let cfg = state.config.read().await.clone();
+    let cfg = state.config_rx.borrow().clone();
     let Some(ref usdt) = snap.usdt else {
         return Err(ApiError::new(
             ErrorCode::UpstreamUnavailable,
@@ -434,6 +450,7 @@ pub async fn get_usdt_top(
     };
     Ok(json_with_scoped_etag(
         &scope,
+        SnapshotDomain::Usdt,
         &req_headers,
         &snap,
         &cfg,
@@ -448,7 +465,7 @@ pub async fn get_usdt_excluded(
 ) -> Result<Response, ApiError> {
     let trace_id = request_trace_id(&req_headers);
     let snap = state.snapshot_rx.borrow().clone();
-    let cfg = state.config.read().await.clone();
+    let cfg = state.config_rx.borrow().clone();
     let Some(ref usdt) = snap.usdt else {
         return Err(ApiError::new(
             ErrorCode::UpstreamUnavailable,
@@ -479,6 +496,7 @@ pub async fn get_usdt_excluded(
     };
     Ok(json_with_scoped_etag(
         "excluded",
+        SnapshotDomain::Usdt,
         &req_headers,
         &snap,
         &cfg,
@@ -493,7 +511,7 @@ pub async fn get_usdt_excluded(
 /// `GET /api/v1/markets` — Unified all-in-one market dashboard.
 pub async fn get_markets(State(state): State<AppState>, req_headers: HeaderMap) -> Response {
     let snap = state.snapshot_rx.borrow().clone();
-    let cfg = state.config.read().await.clone();
+    let cfg = state.config_rx.borrow().clone();
 
     #[derive(Serialize)]
     struct MarketsResponse<'a> {
@@ -511,13 +529,20 @@ pub async fn get_markets(State(state): State<AppState>, req_headers: HeaderMap) 
         gold: &snap.gold,
         fiat: &snap.fiat,
     };
-    json_with_scoped_etag("markets", &req_headers, &snap, &cfg, &body)
+    json_with_scoped_etag(
+        "markets",
+        SnapshotDomain::All,
+        &req_headers,
+        &snap,
+        &cfg,
+        &body,
+    )
 }
 
 /// `GET /api/v1/markets/crypto`
 pub async fn get_markets_crypto(State(state): State<AppState>, req_headers: HeaderMap) -> Response {
     let snap = state.snapshot_rx.borrow().clone();
-    let cfg = state.config.read().await.clone();
+    let cfg = state.config_rx.borrow().clone();
 
     #[derive(Serialize)]
     struct CryptoResponse<'a> {
@@ -528,13 +553,20 @@ pub async fn get_markets_crypto(State(state): State<AppState>, req_headers: Head
         meta: build_meta(&snap, &cfg),
         assets: &snap.crypto,
     };
-    json_with_scoped_etag("markets-crypto", &req_headers, &snap, &cfg, &body)
+    json_with_scoped_etag(
+        "markets-crypto",
+        SnapshotDomain::Crypto,
+        &req_headers,
+        &snap,
+        &cfg,
+        &body,
+    )
 }
 
 /// `GET /api/v1/markets/gold`
 pub async fn get_markets_gold(State(state): State<AppState>, req_headers: HeaderMap) -> Response {
     let snap = state.snapshot_rx.borrow().clone();
-    let cfg = state.config.read().await.clone();
+    let cfg = state.config_rx.borrow().clone();
 
     #[derive(Serialize)]
     struct GoldResponse<'a> {
@@ -545,13 +577,20 @@ pub async fn get_markets_gold(State(state): State<AppState>, req_headers: Header
         meta: build_meta(&snap, &cfg),
         assets: &snap.gold,
     };
-    json_with_scoped_etag("markets-gold", &req_headers, &snap, &cfg, &body)
+    json_with_scoped_etag(
+        "markets-gold",
+        SnapshotDomain::Tgju,
+        &req_headers,
+        &snap,
+        &cfg,
+        &body,
+    )
 }
 
 /// `GET /api/v1/markets/fiat`
 pub async fn get_markets_fiat(State(state): State<AppState>, req_headers: HeaderMap) -> Response {
     let snap = state.snapshot_rx.borrow().clone();
-    let cfg = state.config.read().await.clone();
+    let cfg = state.config_rx.borrow().clone();
 
     #[derive(Serialize)]
     struct FiatResponse<'a> {
@@ -562,7 +601,14 @@ pub async fn get_markets_fiat(State(state): State<AppState>, req_headers: Header
         meta: build_meta(&snap, &cfg),
         assets: &snap.fiat,
     };
-    json_with_scoped_etag("markets-fiat", &req_headers, &snap, &cfg, &body)
+    json_with_scoped_etag(
+        "markets-fiat",
+        SnapshotDomain::Tgju,
+        &req_headers,
+        &snap,
+        &cfg,
+        &body,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -646,7 +692,7 @@ pub async fn get_history_daily(
         ));
     }
 
-    let digest_hour = state.config.read().await.http.digest_hour;
+    let digest_hour = state.config_rx.borrow().http.digest_hour;
     let rollups = state.store.query_daily(days).await.map_err(|_| {
         ApiError::new(
             ErrorCode::InternalError,
@@ -744,7 +790,7 @@ pub async fn get_stream(
     req_headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     let trace_id = request_trace_id(&req_headers);
-    let max_clients = state.config.read().await.http.max_sse_clients;
+    let max_clients = state.config_rx.borrow().http.max_sse_clients;
     let snap = state.snapshot_rx.borrow().clone();
 
     let initial = Some(MarketStreamEvent {
@@ -907,7 +953,7 @@ pub async fn admin_get_config(
     State(state): State<AppState>,
     Extension(_actor): Extension<AdminActor>,
 ) -> Response {
-    let cfg = state.config.read().await.clone();
+    let cfg = state.config_rx.borrow().clone();
     Json(cfg).into_response()
 }
 
@@ -927,7 +973,7 @@ pub async fn admin_patch_config(
     let trace_id = request_trace_id(&req_headers);
 
     let _write_guard = state.config_write_lock.lock().await;
-    let current = state.config.read().await.clone();
+    let current = state.config_rx.borrow().clone();
     let candidate = current.apply_patch(&patch).map_err(|violations| {
         ApiError::new(
             ErrorCode::ConfigOutOfBounds,
@@ -961,7 +1007,7 @@ pub async fn admin_patch_config(
             )
         })?;
 
-    publish_runtime_config(&state, saved.clone()).await;
+    publish_runtime_config(&state, saved.clone());
     Ok(Json(saved).into_response())
 }
 
@@ -974,7 +1020,7 @@ pub async fn admin_reset_config(
     let trace_id = request_trace_id(&req_headers);
 
     let _write_guard = state.config_write_lock.lock().await;
-    let cur_ver = state.config.read().await.version;
+    let cur_ver = state.config_rx.borrow().version;
     let fresh = RuntimeConfig {
         version: cur_ver.saturating_add(1),
         ..RuntimeConfig::default()
@@ -998,7 +1044,7 @@ pub async fn admin_reset_config(
             )
         })?;
 
-    publish_runtime_config(&state, saved.clone()).await;
+    publish_runtime_config(&state, saved.clone());
     Ok(Json(saved).into_response())
 }
 
@@ -1039,7 +1085,7 @@ pub async fn admin_rollback_config(
             }
         })?;
 
-    publish_runtime_config(&state, rolled.clone()).await;
+    publish_runtime_config(&state, rolled.clone());
     Ok(Json(rolled).into_response())
 }
 
@@ -1108,7 +1154,7 @@ pub async fn admin_patch_source(
     })?;
 
     let _write_guard = state.config_write_lock.lock().await;
-    let current = state.config.read().await.clone();
+    let current = state.config_rx.borrow().clone();
     let candidate = current
         .apply_source_patch(source_id, &patch)
         .map_err(|violations| {
@@ -1140,7 +1186,7 @@ pub async fn admin_patch_source(
             )
         })?;
 
-    publish_runtime_config(&state, saved.clone()).await;
+    publish_runtime_config(&state, saved.clone());
     Ok(Json(serde_json::json!({
         "source": source_id.as_str(),
         "version": saved.version,
@@ -1193,12 +1239,9 @@ pub async fn admin_raw_quotes(
     Json(serde_json::json!({ "count": raw.len(), "quotes": raw })).into_response()
 }
 
-async fn publish_runtime_config(state: &AppState, cfg: RuntimeConfig) {
+fn publish_runtime_config(state: &AppState, cfg: RuntimeConfig) {
     let poller_settings = std::sync::Arc::new(cfg.to_poller_settings());
-    {
-        let mut guard = state.config.write().await;
-        *guard = cfg;
-    }
+    let _ = state.config_tx.send(std::sync::Arc::new(cfg));
     let _ = state.poller_settings_tx.send(poller_settings);
 }
 
@@ -1234,7 +1277,7 @@ pub async fn health_ready(
     }
 
     let snap = state.snapshot_rx.borrow().clone();
-    let cfg = state.config.read().await.clone();
+    let cfg = state.config_rx.borrow().clone();
     let Some(ref usdt) = snap.usdt else {
         return Err(ApiError::new(
             ErrorCode::UpstreamUnavailable,
