@@ -1,0 +1,38 @@
+name: Market Board Refresh
+
+on:
+  schedule:
+    # Every 4 hours (offset at :17 to avoid top-of-the-hour GitHub Actions queue spikes)
+    - cron: "17 */4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: market-board-refresh
+  cancel-in-progress: false
+
+jobs:
+  update-market-board:
+    name: Refresh 5 Fiats, 10 Cryptos & 5 Equities in README
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Fetch live market snapshot & render README board
+        run: python3 scripts/update-market-board.py
+
+      - name: Commit & push updated README if changed
+        run: |
+          if git diff --quiet README.md; then
+            echo "No market board changes to commit."
+            exit 0
+          fi
+          git config user.name "Freak 4L"
+          git config user.email "freakxray@proton.me"
+          git add README.md
+          git commit -m "chore(market-board): refresh live 5 fiats, 10 cryptos & 5 equities [skip ci]"
+          git push origin HEAD:main
