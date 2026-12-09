@@ -1,0 +1,1286 @@
+#![allow(clippy::items_after_statements)]
+//! HTTP handlers for all public market endpoints, conversion calculator,
+//! historical OHLC/samples, SSE streaming, alerts, hyper-flexible admin Runtime Config,
+//! observability, and OpenAPI/Scalar documentation.
+
+use std::sync::Arc;
+
+use axum::Json;
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::{Html, IntoResponse, Response};
+use serde::{Deserialize, Serialize};
+
+use crate::alerts::{CreateAlertRequest, validate_webhook_url};
+use crate::api::AppState;
+use crate::api::auth::{require_admin_bearer, require_optional_bearer};
+use crate::api::error::{ApiError, ErrorCode};
+use crate::api::stream::subscribe_sse;
+use crate::config::{RuntimeConfig, RuntimeConfigPatch, SourcePatch, ValidationViolation};
+use crate::convert::{ConversionMetric, ConvertError, convert_assets};
+use crate::domain::{MarketSnapshot, QuoteFlag, SourceId, TrustedExchange};
+use crate::jalali::{format_jalali_tehran, format_rfc3339_utc, now_unix_secs};
+use crate::poller::{ManualPollResult, MarketStreamEvent};
+
+/// Static `OpenAPI` 3.1.0 specification embedded directly into the binary (zero `utoipa` bloat).
+pub const OPENAPI_JSON: &str = include_str!("../../openapi/openapi.json");
+
+const SCALAR_DOCS_HTML: &str = r#"<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>usdtapi — OpenAPI 3.1 Reference</title>
+</head>
+<body>
+  <script id="api-reference" data-url="/openapi.json"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@scalar/api-reference"></script>
+</body>
+</html>"#;
+
+/// Concise response metadata attached to market endpoints.
+#[derive(Debug, Serialize)]
+pub struct ResponseMeta {
+    pub version: u64,
+    pub fetched_at_utc: String,
+    pub fetched_at_jalali: String,
+    pub age_sec: i64,
+    pub freshness: &'static str,
+    pub source_status: &'static str,
+    pub disclaimer: &'static str,
+}
+
+fn build_meta(snap: &MarketSnapshot, max_fresh_age_sec: i64) -> ResponseMeta {
+    let now = now_unix_secs();
+    let age_sec = snap
+        .usdt
+        .as_ref()
+        .map_or_else(
+            || now.saturating_sub(snap.fetched_at_unix),
+            |u| now.saturating_sub(u.fetched_at_unix),
+        )
+        .max(0);
+    let freshness = snap.freshness(now, max_fresh_age_sec).as_str();
+    let source_status = snap
+        .usdt
+        .as_ref()
+        .map_or("unavailable", |u| u.stats.quorum_tier.as_header_str());
+
+    ResponseMeta {
+        version: snap.version,
+        fetched_at_utc: snap.fetched_at_utc.clone(),
+        fetched_at_jalali: snap.fetched_at_jalali.clone(),
+        age_sec,
+        freshness,
+        source_status,
+        disclaimer: "Informational market aggregation only; not financial advice.",
+    }
+}
+
+fn request_trace_id(headers: &HeaderMap) -> String {
+    headers
+        .get("x-request-id")
+        .and_then(|v| v.to_str().ok())
+        .map_or_else(|| format!("req_{}", now_unix_secs()), ToOwned::to_owned)
+}
+
+fn attach_cache_and_freshness_headers(
+    headers: &mut HeaderMap,
+    snap: &MarketSnapshot,
+    cfg: &RuntimeConfig,
+) {
+    let now = now_unix_secs();
+    let age = now.saturating_sub(snap.fetched_at_unix).max(0);
+    let etag = snap.etag();
+    let cc = format!(
+        "public, max-age={}, stale-while-revalidate={}",
+        cfg.http.cache_max_age_sec, cfg.http.stale_while_revalidate_sec
+    );
+    let freshness = snap.freshness(now, cfg.http.max_fresh_age_sec).as_str();
+    let src_status = snap
+        .usdt
+        .as_ref()
+        .map_or("unavailable", |u| u.stats.quorum_tier.as_header_str());
+
+    if let Ok(v) = HeaderValue::from_str(&etag) {
+        headers.insert(header::ETAG, v);
+    }
+    if let Ok(v) = HeaderValue::from_str(&cc) {
+        headers.insert(header::CACHE_CONTROL, v);
+    }
+    if let Ok(v) = HeaderValue::from_str(&age.to_string()) {
+        headers.insert(header::AGE, v);
+    }
+    headers.insert("x-data-freshness", HeaderValue::from_static(freshness));
+    headers.insert("x-source-status", HeaderValue::from_static(src_status));
+}
+
+fn etag_matches(req_headers: &HeaderMap, etag: &str) -> bool {
+    let Some(inm) = req_headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return false;
+    };
+    inm.split(',').any(|part| {
+        let trimmed = part.trim().trim_start_matches("W/");
+        trimmed == etag || trimmed == "*"
+    })
+}
+
+fn json_with_snapshot_headers<T: Serialize>(
+    req_headers: &HeaderMap,
+    snap: &MarketSnapshot,
+    cfg: &RuntimeConfig,
+    payload: &T,
+) -> Response {
+    let etag = snap.etag();
+    if etag_matches(req_headers, &etag) {
+        let mut res = StatusCode::NOT_MODIFIED.into_response();
+        attach_cache_and_freshness_headers(res.headers_mut(), snap, cfg);
+        return res;
+    }
+
+    let mut res = Json(payload).into_response();
+    attach_cache_and_freshness_headers(res.headers_mut(), snap, cfg);
+    res
+}
+
+// ---------------------------------------------------------------------------
+// Public USDT Endpoints
+// ---------------------------------------------------------------------------
+
+/// `GET /api/v1/usdt` — Clean aggregated USDT/IRT summary.
+pub async fn get_usdt(
+    State(state): State<AppState>,
+    req_headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let trace_id = request_trace_id(&req_headers);
+    let snap = state.snapshot_rx.borrow().clone();
+    let cfg = state.config.read().await.clone();
+
+    let Some(ref usdt) = snap.usdt else {
+        return Err(ApiError::new(
+            ErrorCode::UpstreamUnavailable,
+            "No USDT snapshot available yet; background pollers are warming up.",
+            "/api/v1/usdt",
+            trace_id,
+        )
+        .with_retry_after(5));
+    };
+
+    if !usdt.stats.quorum_ok && usdt.stats.median_toman <= 0 {
+        return Err(ApiError::new(
+            ErrorCode::QuorumNotMet,
+            format!(
+                "Only {} trusted exchanges passed quality checks; minimum required is {}.",
+                usdt.stats.trusted_count, usdt.stats.min_trusted_required
+            ),
+            "/api/v1/usdt",
+            trace_id,
+        )
+        .with_retry_after(15));
+    }
+
+    #[derive(Serialize)]
+    struct UsdtSummaryResponse<'a> {
+        meta: ResponseMeta,
+        stats: &'a crate::domain::UsdtStats,
+    }
+
+    let body = UsdtSummaryResponse {
+        meta: build_meta(&snap, cfg.http.max_fresh_age_sec),
+        stats: &usdt.stats,
+    };
+    Ok(json_with_snapshot_headers(&req_headers, &snap, &cfg, &body))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ExchangesQuery {
+    pub q: Option<String>,
+    pub source: Option<String>,
+    pub sort: Option<String>,
+    pub order: Option<String>,
+    pub include_delayed: Option<bool>,
+    pub limit: Option<usize>,
+    pub offset: Option<usize>,
+}
+
+/// `GET /api/v1/usdt/exchanges` — Filterable, sortable, paginated trusted exchange list.
+pub async fn get_usdt_exchanges(
+    State(state): State<AppState>,
+    req_headers: HeaderMap,
+    Query(query): Query<ExchangesQuery>,
+) -> Result<Response, ApiError> {
+    let trace_id = request_trace_id(&req_headers);
+    let snap = state.snapshot_rx.borrow().clone();
+    let cfg = state.config.read().await.clone();
+
+    let limit = query.limit.unwrap_or(25);
+    if !(1..=100).contains(&limit) {
+        return Err(ApiError::new(
+            ErrorCode::InvalidQueryParam,
+            "limit must be between 1 and 100",
+            "/api/v1/usdt/exchanges",
+            trace_id,
+        )
+        .with_invalid_params(vec![ValidationViolation {
+            field: "limit".to_owned(),
+            reason: "must be in range 1..=100".to_owned(),
+        }]));
+    }
+    let offset = query.offset.unwrap_or(0);
+    let include_delayed = query.include_delayed.unwrap_or(true);
+    let sort_key = query.sort.as_deref().unwrap_or("ask");
+    if !matches!(sort_key, "ask" | "bid" | "stale" | "dev") {
+        return Err(ApiError::new(
+            ErrorCode::InvalidQueryParam,
+            "sort must be one of: ask, bid, stale, dev",
+            "/api/v1/usdt/exchanges",
+            trace_id,
+        ));
+    }
+    let order = query.order.as_deref().unwrap_or("asc");
+    if !matches!(order, "asc" | "desc") {
+        return Err(ApiError::new(
+            ErrorCode::InvalidQueryParam,
+            "order must be asc or desc",
+            "/api/v1/usdt/exchanges",
+            trace_id,
+        ));
+    }
+
+    let source_filter = match query.source.as_deref() {
+        Some(raw) => Some(SourceId::parse(raw).ok_or_else(|| {
+            ApiError::new(
+                ErrorCode::InvalidQueryParam,
+                format!("unknown source filter '{raw}'"),
+                "/api/v1/usdt/exchanges",
+                trace_id.clone(),
+            )
+        })?),
+        None => None,
+    };
+
+    let Some(ref usdt) = snap.usdt else {
+        return Err(ApiError::new(
+            ErrorCode::UpstreamUnavailable,
+            "USDT market data is warming up.",
+            "/api/v1/usdt/exchanges",
+            trace_id,
+        )
+        .with_retry_after(5));
+    };
+
+    let needle = query.q.as_deref().map(str::to_lowercase);
+    let mut items: Vec<&TrustedExchange> = usdt
+        .trusted
+        .iter()
+        .filter(|e| include_delayed || !e.flags.contains(&QuoteFlag::Delayed))
+        .filter(|e| source_filter.is_none_or(|s| e.source == s))
+        .filter(|e| {
+            needle.as_ref().is_none_or(|q| {
+                e.slug.contains(q.as_str()) || e.name.to_lowercase().contains(q.as_str())
+            })
+        })
+        .collect();
+
+    items.sort_by(|a, b| {
+        let ord = match sort_key {
+            "bid" => a.bid_toman.unwrap_or(0).cmp(&b.bid_toman.unwrap_or(0)),
+            "stale" => a.stale_minutes.cmp(&b.stale_minutes),
+            "dev" => a.dev_pct.total_cmp(&b.dev_pct),
+            _ => a.ask_toman.cmp(&b.ask_toman),
+        };
+        if order == "desc" { ord.reverse() } else { ord }
+    });
+
+    let total = items.len();
+    let page: Vec<&TrustedExchange> = items.into_iter().skip(offset).take(limit).collect();
+    let has_more = offset + page.len() < total;
+
+    #[derive(Serialize)]
+    struct Pagination {
+        limit: usize,
+        offset: usize,
+        total: usize,
+        has_more: bool,
+    }
+    #[derive(Serialize)]
+    struct ExchangesResponse<'a> {
+        meta: ResponseMeta,
+        pagination: Pagination,
+        exchanges: Vec<&'a TrustedExchange>,
+    }
+
+    let body = ExchangesResponse {
+        meta: build_meta(&snap, cfg.http.max_fresh_age_sec),
+        pagination: Pagination {
+            limit,
+            offset,
+            total,
+            has_more,
+        },
+        exchanges: page,
+    };
+    Ok(json_with_snapshot_headers(&req_headers, &snap, &cfg, &body))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct TopQuery {
+    pub n: Option<usize>,
+}
+
+/// `GET /api/v1/usdt/top` — Top N best buy (lowest ask) and best sell (highest bid) exchanges.
+pub async fn get_usdt_top(
+    State(state): State<AppState>,
+    req_headers: HeaderMap,
+    Query(query): Query<TopQuery>,
+) -> Result<Response, ApiError> {
+    let trace_id = request_trace_id(&req_headers);
+    let n = query.n.unwrap_or(5);
+    if !(1..=25).contains(&n) {
+        return Err(ApiError::new(
+            ErrorCode::InvalidQueryParam,
+            "n must be between 1 and 25",
+            "/api/v1/usdt/top",
+            trace_id,
+        ));
+    }
+
+    let snap = state.snapshot_rx.borrow().clone();
+    let cfg = state.config.read().await.clone();
+    let Some(ref usdt) = snap.usdt else {
+        return Err(ApiError::new(
+            ErrorCode::UpstreamUnavailable,
+            "USDT market data is warming up.",
+            "/api/v1/usdt/top",
+            trace_id,
+        )
+        .with_retry_after(5));
+    };
+
+    let mut best_buy: Vec<&TrustedExchange> = usdt.trusted.iter().collect();
+    best_buy.sort_by_key(|e| e.ask_toman);
+    best_buy.truncate(n);
+
+    let mut best_sell: Vec<&TrustedExchange> = usdt
+        .trusted
+        .iter()
+        .filter(|e| e.bid_toman.is_some())
+        .collect();
+    best_sell.sort_by_key(|a| std::cmp::Reverse(a.bid_toman.unwrap_or(0)));
+    best_sell.truncate(n);
+
+    #[derive(Serialize)]
+    struct TopResponse<'a> {
+        meta: ResponseMeta,
+        best_buy: Vec<&'a TrustedExchange>,
+        best_sell: Vec<&'a TrustedExchange>,
+    }
+
+    let body = TopResponse {
+        meta: build_meta(&snap, cfg.http.max_fresh_age_sec),
+        best_buy,
+        best_sell,
+    };
+    Ok(json_with_snapshot_headers(&req_headers, &snap, &cfg, &body))
+}
+
+/// `GET /api/v1/usdt/excluded` — Full quality transparency: rejected quotes, bad bids & thresholds.
+pub async fn get_usdt_excluded(
+    State(state): State<AppState>,
+    req_headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let trace_id = request_trace_id(&req_headers);
+    let snap = state.snapshot_rx.borrow().clone();
+    let cfg = state.config.read().await.clone();
+    let Some(ref usdt) = snap.usdt else {
+        return Err(ApiError::new(
+            ErrorCode::UpstreamUnavailable,
+            "USDT market data is warming up.",
+            "/api/v1/usdt/excluded",
+            trace_id,
+        )
+        .with_retry_after(5));
+    };
+
+    #[derive(Serialize)]
+    struct ExcludedResponse<'a> {
+        meta: ResponseMeta,
+        thresholds: &'a crate::quality::QualityParams,
+        mad_pct: f64,
+        band_pct: f64,
+        excluded: &'a [crate::domain::ExcludedExchange],
+        bad_bids: &'a [crate::domain::BadBidExchange],
+    }
+
+    let body = ExcludedResponse {
+        meta: build_meta(&snap, cfg.http.max_fresh_age_sec),
+        thresholds: &cfg.quality,
+        mad_pct: usdt.stats.mad_pct,
+        band_pct: usdt.stats.band_pct,
+        excluded: &usdt.excluded,
+        bad_bids: &usdt.bad_bids,
+    };
+    Ok(json_with_snapshot_headers(&req_headers, &snap, &cfg, &body))
+}
+
+// ---------------------------------------------------------------------------
+// Multi-Market Endpoints (Crypto, Gold/Coins, Forex)
+// ---------------------------------------------------------------------------
+
+/// `GET /api/v1/markets` — Unified all-in-one market dashboard.
+pub async fn get_markets(State(state): State<AppState>, req_headers: HeaderMap) -> Response {
+    let snap = state.snapshot_rx.borrow().clone();
+    let cfg = state.config.read().await.clone();
+
+    #[derive(Serialize)]
+    struct MarketsResponse<'a> {
+        meta: ResponseMeta,
+        usdt: Option<&'a crate::domain::UsdtStats>,
+        crypto: &'a [crate::domain::CryptoAsset],
+        gold: &'a [crate::domain::TgjuAsset],
+        fiat: &'a [crate::domain::TgjuAsset],
+    }
+
+    let body = MarketsResponse {
+        meta: build_meta(&snap, cfg.http.max_fresh_age_sec),
+        usdt: snap.usdt.as_ref().map(|u| &u.stats),
+        crypto: &snap.crypto,
+        gold: &snap.gold,
+        fiat: &snap.fiat,
+    };
+    json_with_snapshot_headers(&req_headers, &snap, &cfg, &body)
+}
+
+/// `GET /api/v1/markets/crypto`
+pub async fn get_markets_crypto(State(state): State<AppState>, req_headers: HeaderMap) -> Response {
+    let snap = state.snapshot_rx.borrow().clone();
+    let cfg = state.config.read().await.clone();
+
+    #[derive(Serialize)]
+    struct CryptoResponse<'a> {
+        meta: ResponseMeta,
+        assets: &'a [crate::domain::CryptoAsset],
+    }
+    let body = CryptoResponse {
+        meta: build_meta(&snap, cfg.http.max_fresh_age_sec),
+        assets: &snap.crypto,
+    };
+    json_with_snapshot_headers(&req_headers, &snap, &cfg, &body)
+}
+
+/// `GET /api/v1/markets/gold`
+pub async fn get_markets_gold(State(state): State<AppState>, req_headers: HeaderMap) -> Response {
+    let snap = state.snapshot_rx.borrow().clone();
+    let cfg = state.config.read().await.clone();
+
+    #[derive(Serialize)]
+    struct GoldResponse<'a> {
+        meta: ResponseMeta,
+        assets: &'a [crate::domain::TgjuAsset],
+    }
+    let body = GoldResponse {
+        meta: build_meta(&snap, cfg.http.max_fresh_age_sec),
+        assets: &snap.gold,
+    };
+    json_with_snapshot_headers(&req_headers, &snap, &cfg, &body)
+}
+
+/// `GET /api/v1/markets/fiat`
+pub async fn get_markets_fiat(State(state): State<AppState>, req_headers: HeaderMap) -> Response {
+    let snap = state.snapshot_rx.borrow().clone();
+    let cfg = state.config.read().await.clone();
+
+    #[derive(Serialize)]
+    struct FiatResponse<'a> {
+        meta: ResponseMeta,
+        assets: &'a [crate::domain::TgjuAsset],
+    }
+    let body = FiatResponse {
+        meta: build_meta(&snap, cfg.http.max_fresh_age_sec),
+        assets: &snap.fiat,
+    };
+    json_with_snapshot_headers(&req_headers, &snap, &cfg, &body)
+}
+
+// ---------------------------------------------------------------------------
+// Conversion Calculator & Historical Rollups
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+pub struct ConvertQuery {
+    pub amount: f64,
+    pub from: String,
+    pub to: String,
+    pub metric: Option<String>,
+}
+
+/// `GET /api/v1/convert?amount=100&from=USDT&to=IRT&metric=median`
+pub async fn get_convert(
+    State(state): State<AppState>,
+    req_headers: HeaderMap,
+    Query(query): Query<ConvertQuery>,
+) -> Result<Response, ApiError> {
+    let trace_id = request_trace_id(&req_headers);
+    let metric = match query.metric.as_deref() {
+        Some(raw) => ConversionMetric::parse(raw).ok_or_else(|| {
+            ApiError::new(
+                ErrorCode::InvalidQueryParam,
+                "metric must be one of: median, best_buy, best_sell, avg",
+                "/api/v1/convert",
+                trace_id.clone(),
+            )
+        })?,
+        None => ConversionMetric::Median,
+    };
+
+    let snap = state.snapshot_rx.borrow().clone();
+    let result = convert_assets(&snap, query.amount, &query.from, &query.to, metric).map_err(
+        |err| match err {
+            ConvertError::InvalidAmount => ApiError::new(
+                ErrorCode::InvalidQueryParam,
+                err.to_string(),
+                "/api/v1/convert",
+                trace_id,
+            ),
+            ConvertError::UnsupportedAsset(_) => ApiError::new(
+                ErrorCode::UnsupportedAsset,
+                err.to_string(),
+                "/api/v1/convert",
+                trace_id,
+            ),
+            ConvertError::MarketDataUnavailable(_) => ApiError::new(
+                ErrorCode::UpstreamUnavailable,
+                err.to_string(),
+                "/api/v1/convert",
+                trace_id,
+            )
+            .with_retry_after(10),
+        },
+    )?;
+
+    Ok(Json(result).into_response())
+}
+
+#[derive(Debug, Deserialize)]
+pub struct DailyQuery {
+    pub days: Option<usize>,
+}
+
+/// `GET /api/v1/history/daily?days=7`
+pub async fn get_history_daily(
+    State(state): State<AppState>,
+    req_headers: HeaderMap,
+    Query(query): Query<DailyQuery>,
+) -> Result<Response, ApiError> {
+    let trace_id = request_trace_id(&req_headers);
+    let days = query.days.unwrap_or(7);
+    if !(1..=365).contains(&days) {
+        return Err(ApiError::new(
+            ErrorCode::InvalidQueryParam,
+            "days must be in range 1..=365",
+            "/api/v1/history/daily",
+            trace_id,
+        ));
+    }
+
+    let rollups = state.store.query_daily(days).await.map_err(|_| {
+        ApiError::new(
+            ErrorCode::InternalError,
+            "Failed to query daily rollups.",
+            "/api/v1/history/daily",
+            trace_id,
+        )
+    })?;
+
+    #[derive(Serialize)]
+    struct DailyResponse {
+        days_requested: usize,
+        count: usize,
+        daily: Vec<crate::domain::DailyRollup>,
+    }
+
+    Ok(Json(DailyResponse {
+        days_requested: days,
+        count: rollups.len(),
+        daily: rollups,
+    })
+    .into_response())
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SamplesQuery {
+    pub day: Option<String>,
+    pub limit: Option<usize>,
+}
+
+/// `GET /api/v1/history/samples?day=YYYY-MM-DD&limit=100`
+pub async fn get_history_samples(
+    State(state): State<AppState>,
+    req_headers: HeaderMap,
+    Query(query): Query<SamplesQuery>,
+) -> Result<Response, ApiError> {
+    let trace_id = request_trace_id(&req_headers);
+    let limit = query.limit.unwrap_or(100);
+    if !(1..=500).contains(&limit) {
+        return Err(ApiError::new(
+            ErrorCode::InvalidQueryParam,
+            "limit must be in range 1..=500",
+            "/api/v1/history/samples",
+            trace_id,
+        ));
+    }
+    if let Some(ref d) = query.day
+        && (d.len() != 10 || d.as_bytes()[4] != b'-' || d.as_bytes()[7] != b'-')
+    {
+        return Err(ApiError::new(
+            ErrorCode::InvalidQueryParam,
+            "day must match YYYY-MM-DD format",
+            "/api/v1/history/samples",
+            trace_id,
+        ));
+    }
+
+    let samples = state
+        .store
+        .query_samples(query.day.clone(), limit)
+        .await
+        .map_err(|_| {
+            ApiError::new(
+                ErrorCode::InternalError,
+                "Failed to query intraday samples.",
+                "/api/v1/history/samples",
+                trace_id,
+            )
+        })?;
+
+    #[derive(Serialize)]
+    struct SamplesResponse {
+        day: Option<String>,
+        count: usize,
+        samples: Vec<crate::domain::PriceSample>,
+    }
+
+    Ok(Json(SamplesResponse {
+        day: query.day,
+        count: samples.len(),
+        samples,
+    })
+    .into_response())
+}
+
+// ---------------------------------------------------------------------------
+// Real-Time SSE Stream
+// ---------------------------------------------------------------------------
+
+/// `GET /api/v1/stream` — Bounded Server-Sent Events feed of live market updates.
+pub async fn get_stream(
+    State(state): State<AppState>,
+    req_headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let trace_id = request_trace_id(&req_headers);
+    let max_clients = state.config.read().await.http.max_sse_clients;
+    let snap = state.snapshot_rx.borrow().clone();
+
+    let initial = Some(MarketStreamEvent {
+        event: "snapshot".to_owned(),
+        version: snap.version,
+        fetched_at_utc: snap.fetched_at_utc.clone(),
+        median_toman: snap.usdt.as_ref().map(|u| u.stats.median_toman),
+        best_buy_toman: snap.usdt.as_ref().map(|u| u.stats.best_buy_toman),
+        best_sell_toman: snap.usdt.as_ref().and_then(|u| u.stats.best_sell_toman),
+        trusted_count: snap.usdt.as_ref().map_or(0, |u| u.stats.trusted_count),
+        quorum_ok: snap.usdt.as_ref().is_some_and(|u| u.stats.quorum_ok),
+    });
+
+    let sse = subscribe_sse(&state.event_tx, state.metrics.clone(), max_clients, initial)
+        .ok_or_else(|| {
+            ApiError::new(
+                ErrorCode::SseLimitReached,
+                format!("Active SSE subscriber limit ({max_clients}) reached."),
+                "/api/v1/stream",
+                trace_id,
+            )
+            .with_retry_after(10)
+        })?;
+
+    Ok(sse.into_response())
+}
+
+// ---------------------------------------------------------------------------
+// Alerts Endpoints (Authenticated Admin / API Key)
+// ---------------------------------------------------------------------------
+
+/// `GET /api/v1/alerts`
+pub async fn list_alerts(
+    State(state): State<AppState>,
+    req_headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let trace_id = request_trace_id(&req_headers);
+    let _actor = require_admin_bearer(
+        &req_headers,
+        state.env.admin_api_key.as_deref(),
+        "/api/v1/alerts",
+        &trace_id,
+    )?;
+
+    let alerts = state.store.list_alerts().await.map_err(|_| {
+        ApiError::new(
+            ErrorCode::InternalError,
+            "Failed to list alerts.",
+            "/api/v1/alerts",
+            trace_id,
+        )
+    })?;
+
+    Ok(Json(serde_json::json!({ "count": alerts.len(), "alerts": alerts })).into_response())
+}
+
+/// `POST /api/v1/alerts`
+pub async fn create_alert(
+    State(state): State<AppState>,
+    req_headers: HeaderMap,
+    Json(req): Json<CreateAlertRequest>,
+) -> Result<Response, ApiError> {
+    let trace_id = request_trace_id(&req_headers);
+    let _actor = require_admin_bearer(
+        &req_headers,
+        state.env.admin_api_key.as_deref(),
+        "/api/v1/alerts",
+        &trace_id,
+    )?;
+
+    if req.target_toman <= 0 {
+        return Err(ApiError::new(
+            ErrorCode::InvalidQueryParam,
+            "target_toman must be strictly positive",
+            "/api/v1/alerts",
+            trace_id,
+        ));
+    }
+
+    let validated_webhook = match req.webhook_url.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => {
+            let valid = validate_webhook_url(raw).map_err(|reason| {
+                ApiError::new(
+                    ErrorCode::WebhookUrlBlocked,
+                    reason,
+                    "/api/v1/alerts",
+                    trace_id.clone(),
+                )
+            })?;
+            Some(valid)
+        }
+        _ => None,
+    };
+
+    let created = state
+        .store
+        .create_alert(req, validated_webhook)
+        .await
+        .map_err(|_| {
+            ApiError::new(
+                ErrorCode::InternalError,
+                "Failed to persist alert.",
+                "/api/v1/alerts",
+                trace_id,
+            )
+        })?;
+
+    Ok((StatusCode::CREATED, Json(created)).into_response())
+}
+
+/// `DELETE /api/v1/alerts/{id}`
+pub async fn delete_alert(
+    State(state): State<AppState>,
+    req_headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Result<Response, ApiError> {
+    let trace_id = request_trace_id(&req_headers);
+    let instance = format!("/api/v1/alerts/{id}");
+    let _actor = require_admin_bearer(
+        &req_headers,
+        state.env.admin_api_key.as_deref(),
+        &instance,
+        &trace_id,
+    )?;
+
+    let deleted = state.store.delete_alert(id).await.map_err(|_| {
+        ApiError::new(
+            ErrorCode::InternalError,
+            "Failed to delete alert.",
+            &instance,
+            trace_id.clone(),
+        )
+    })?;
+
+    if !deleted {
+        return Err(ApiError::new(
+            ErrorCode::ResourceNotFound,
+            format!("Alert {id} not found."),
+            instance,
+            trace_id,
+        ));
+    }
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+// ---------------------------------------------------------------------------
+// Hyper-Flexible Admin Runtime Configuration Endpoints (Fail-Closed Bearer)
+// ---------------------------------------------------------------------------
+
+/// `GET /api/v1/admin/config`
+pub async fn admin_get_config(
+    State(state): State<AppState>,
+    req_headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let trace_id = request_trace_id(&req_headers);
+    let _actor = require_admin_bearer(
+        &req_headers,
+        state.env.admin_api_key.as_deref(),
+        "/api/v1/admin/config",
+        &trace_id,
+    )?;
+
+    let cfg = state.config.read().await.clone();
+    Ok(Json(cfg).into_response())
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PatchConfigQuery {
+    pub dry_run: Option<bool>,
+}
+
+/// `PATCH /api/v1/admin/config` (supports `?dry_run=true`)
+pub async fn admin_patch_config(
+    State(state): State<AppState>,
+    req_headers: HeaderMap,
+    Query(query): Query<PatchConfigQuery>,
+    Json(patch): Json<RuntimeConfigPatch>,
+) -> Result<Response, ApiError> {
+    let trace_id = request_trace_id(&req_headers);
+    let actor = require_admin_bearer(
+        &req_headers,
+        state.env.admin_api_key.as_deref(),
+        "/api/v1/admin/config",
+        &trace_id,
+    )?;
+
+    let current = state.config.read().await.clone();
+    let candidate = current.apply_patch(&patch).map_err(|violations| {
+        ApiError::new(
+            ErrorCode::ConfigOutOfBounds,
+            "One or more configuration fields violate compile-time safety bounds.",
+            "/api/v1/admin/config",
+            trace_id.clone(),
+        )
+        .with_invalid_params(violations)
+    })?;
+
+    if query.dry_run == Some(true) {
+        return Ok(Json(serde_json::json!({
+            "dry_run": true,
+            "valid": true,
+            "preview": candidate
+        }))
+        .into_response());
+    }
+
+    let patch_json = serde_json::to_string(&patch).unwrap_or_else(|_| "{}".to_owned());
+    let saved = state
+        .store
+        .save_config(candidate, "patch".to_owned(), actor, patch_json)
+        .await
+        .map_err(|_| {
+            ApiError::new(
+                ErrorCode::InternalError,
+                "Failed to persist configuration.",
+                "/api/v1/admin/config",
+                trace_id,
+            )
+        })?;
+
+    publish_runtime_config(&state, saved.clone()).await;
+    Ok(Json(saved).into_response())
+}
+
+/// `POST /api/v1/admin/config/reset`
+pub async fn admin_reset_config(
+    State(state): State<AppState>,
+    req_headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let trace_id = request_trace_id(&req_headers);
+    let actor = require_admin_bearer(
+        &req_headers,
+        state.env.admin_api_key.as_deref(),
+        "/api/v1/admin/config/reset",
+        &trace_id,
+    )?;
+
+    let cur_ver = state.config.read().await.version;
+    let fresh = RuntimeConfig {
+        version: cur_ver.saturating_add(1),
+        ..RuntimeConfig::default()
+    };
+
+    let saved = state
+        .store
+        .save_config(
+            fresh,
+            "reset".to_owned(),
+            actor,
+            r#"{"reset":true}"#.to_owned(),
+        )
+        .await
+        .map_err(|_| {
+            ApiError::new(
+                ErrorCode::InternalError,
+                "Failed to reset configuration.",
+                "/api/v1/admin/config/reset",
+                trace_id,
+            )
+        })?;
+
+    publish_runtime_config(&state, saved.clone()).await;
+    Ok(Json(saved).into_response())
+}
+
+/// `POST /api/v1/admin/config/rollback`
+pub async fn admin_rollback_config(
+    State(state): State<AppState>,
+    req_headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let trace_id = request_trace_id(&req_headers);
+    let actor = require_admin_bearer(
+        &req_headers,
+        state.env.admin_api_key.as_deref(),
+        "/api/v1/admin/config/rollback",
+        &trace_id,
+    )?;
+
+    let rolled = state.store.rollback_config(actor).await.map_err(|err| {
+        if matches!(err, crate::storage::StorageError::NotFound) {
+            ApiError::new(
+                ErrorCode::ResourceNotFound,
+                "No previous configuration version available to roll back to.",
+                "/api/v1/admin/config/rollback",
+                trace_id,
+            )
+        } else {
+            ApiError::new(
+                ErrorCode::InternalError,
+                "Failed to roll back configuration.",
+                "/api/v1/admin/config/rollback",
+                trace_id,
+            )
+        }
+    })?;
+
+    publish_runtime_config(&state, rolled.clone()).await;
+    Ok(Json(rolled).into_response())
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AuditQuery {
+    pub limit: Option<usize>,
+}
+
+/// `GET /api/v1/admin/config/audit`
+pub async fn admin_config_audit(
+    State(state): State<AppState>,
+    req_headers: HeaderMap,
+    Query(query): Query<AuditQuery>,
+) -> Result<Response, ApiError> {
+    let trace_id = request_trace_id(&req_headers);
+    let _actor = require_admin_bearer(
+        &req_headers,
+        state.env.admin_api_key.as_deref(),
+        "/api/v1/admin/config/audit",
+        &trace_id,
+    )?;
+
+    let entries = state
+        .store
+        .list_config_audit(query.limit.unwrap_or(50))
+        .await
+        .map_err(|_| {
+            ApiError::new(
+                ErrorCode::InternalError,
+                "Failed to read audit log.",
+                "/api/v1/admin/config/audit",
+                trace_id,
+            )
+        })?;
+
+    Ok(Json(serde_json::json!({ "count": entries.len(), "entries": entries })).into_response())
+}
+
+/// `GET /api/v1/admin/sources`
+pub async fn admin_list_sources(
+    State(state): State<AppState>,
+    req_headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let trace_id = request_trace_id(&req_headers);
+    let _actor = require_admin_bearer(
+        &req_headers,
+        state.env.admin_api_key.as_deref(),
+        "/api/v1/admin/sources",
+        &trace_id,
+    )?;
+
+    let snap = state.snapshot_rx.borrow().clone();
+    Ok(Json(serde_json::json!({ "sources": snap.sources })).into_response())
+}
+
+/// `PATCH /api/v1/admin/sources/{id}`
+pub async fn admin_patch_source(
+    State(state): State<AppState>,
+    req_headers: HeaderMap,
+    Path(id_raw): Path<String>,
+    Json(patch): Json<SourcePatch>,
+) -> Result<Response, ApiError> {
+    let trace_id = request_trace_id(&req_headers);
+    let instance = format!("/api/v1/admin/sources/{id_raw}");
+    let actor = require_admin_bearer(
+        &req_headers,
+        state.env.admin_api_key.as_deref(),
+        &instance,
+        &trace_id,
+    )?;
+
+    let source_id = SourceId::parse(&id_raw).ok_or_else(|| {
+        ApiError::new(
+            ErrorCode::ResourceNotFound,
+            format!("Unknown built-in source id '{id_raw}'."),
+            &instance,
+            trace_id.clone(),
+        )
+    })?;
+
+    let current = state.config.read().await.clone();
+    let candidate = current
+        .apply_source_patch(source_id, &patch)
+        .map_err(|violations| {
+            ApiError::new(
+                ErrorCode::ConfigOutOfBounds,
+                "Source schedule violates compile-time safety bounds.",
+                &instance,
+                trace_id.clone(),
+            )
+            .with_invalid_params(violations)
+        })?;
+
+    let patch_json = serde_json::to_string(&patch).unwrap_or_else(|_| "{}".to_owned());
+    let saved = state
+        .store
+        .save_config(
+            candidate,
+            format!("patch_source:{source_id}"),
+            actor,
+            patch_json,
+        )
+        .await
+        .map_err(|_| {
+            ApiError::new(
+                ErrorCode::InternalError,
+                "Failed to persist source schedule.",
+                &instance,
+                trace_id,
+            )
+        })?;
+
+    publish_runtime_config(&state, saved.clone()).await;
+    Ok(Json(serde_json::json!({
+        "source": source_id.as_str(),
+        "version": saved.version,
+        "schedule": saved.sources.get(source_id.as_str())
+    }))
+    .into_response())
+}
+
+/// `POST /api/v1/admin/poll` — Singleflight guarded manual refresh with cooldown.
+pub async fn admin_trigger_poll(
+    State(state): State<AppState>,
+    req_headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let trace_id = request_trace_id(&req_headers);
+    let _actor = require_admin_bearer(
+        &req_headers,
+        state.env.admin_api_key.as_deref(),
+        "/api/v1/admin/poll",
+        &trace_id,
+    )?;
+
+    match state.poller.trigger_manual_poll().await {
+        ManualPollResult::Completed {
+            version,
+            sources_polled,
+        } => Ok(Json(serde_json::json!({
+            "status": "completed",
+            "version": version,
+            "sources_polled": sources_polled
+        }))
+        .into_response()),
+        ManualPollResult::InFlight => Err(ApiError::new(
+            ErrorCode::PollInProgress,
+            "A manual poll is already executing.",
+            "/api/v1/admin/poll",
+            trace_id,
+        )
+        .with_retry_after(5)),
+        ManualPollResult::Cooldown { retry_after_sec } => Err(ApiError::new(
+            ErrorCode::PollInProgress,
+            format!("Manual poll cooldown active; retry after {retry_after_sec}s."),
+            "/api/v1/admin/poll",
+            trace_id,
+        )
+        .with_retry_after(retry_after_sec)),
+    }
+}
+
+/// `GET /api/v1/admin/raw` — Unfiltered raw quotes currently held across all USDT connectors.
+pub async fn admin_raw_quotes(
+    State(state): State<AppState>,
+    req_headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let trace_id = request_trace_id(&req_headers);
+    let _actor = require_admin_bearer(
+        &req_headers,
+        state.env.admin_api_key.as_deref(),
+        "/api/v1/admin/raw",
+        &trace_id,
+    )?;
+
+    let raw = state.poller.raw_quotes().await;
+    Ok(Json(serde_json::json!({ "count": raw.len(), "quotes": raw })).into_response())
+}
+
+async fn publish_runtime_config(state: &AppState, cfg: RuntimeConfig) {
+    let poller_settings = Arc::new(cfg.to_poller_settings());
+    {
+        let mut guard = state.config.write().await;
+        *guard = cfg;
+    }
+    let _ = state.poller_settings_tx.send(poller_settings);
+}
+
+// ---------------------------------------------------------------------------
+// Health, Metrics & OpenAPI/Scalar Docs
+// ---------------------------------------------------------------------------
+
+/// `GET /health/live` — Always `200 OK` if HTTP runtime is responsive (never touches DB/upstreams).
+pub async fn health_live() -> Response {
+    let now = now_unix_secs();
+    Json(serde_json::json!({
+        "status": "alive",
+        "version": crate::VERSION,
+        "time_utc": format_rfc3339_utc(now),
+        "time_jalali": format_jalali_tehran(now)
+    }))
+    .into_response()
+}
+
+/// `GET /health/ready` — `200 OK` when SQLite is readable AND a valid USDT snapshot exists; else `503`.
+pub async fn health_ready(
+    State(state): State<AppState>,
+    req_headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let trace_id = request_trace_id(&req_headers);
+    if state.store.ping().await.is_err() {
+        return Err(ApiError::new(
+            ErrorCode::InternalError,
+            "Embedded SQLite store is not responsive.",
+            "/health/ready",
+            trace_id,
+        ));
+    }
+
+    let snap = state.snapshot_rx.borrow().clone();
+    let cfg = state.config.read().await.clone();
+    let Some(ref usdt) = snap.usdt else {
+        return Err(ApiError::new(
+            ErrorCode::UpstreamUnavailable,
+            "No USDT snapshot available yet.",
+            "/health/ready",
+            trace_id,
+        )
+        .with_retry_after(5));
+    };
+
+    if !usdt.stats.quorum_ok {
+        return Err(ApiError::new(
+            ErrorCode::QuorumNotMet,
+            format!(
+                "Quorum degraded: {}/{} trusted exchanges.",
+                usdt.stats.trusted_count, usdt.stats.min_trusted_required
+            ),
+            "/health/ready",
+            trace_id,
+        )
+        .with_retry_after(15));
+    }
+
+    let now = now_unix_secs();
+    Ok(Json(serde_json::json!({
+        "status": "ready",
+        "version": crate::VERSION,
+        "snapshot_version": snap.version,
+        "freshness": snap.freshness(now, cfg.http.max_fresh_age_sec).as_str(),
+        "quorum_tier": usdt.stats.quorum_tier,
+        "trusted_exchanges": usdt.stats.trusted_count
+    }))
+    .into_response())
+}
+
+/// `GET /metrics` — Prometheus Exposition Format `0.0.4` (optionally Bearer protected).
+pub async fn get_metrics(
+    State(state): State<AppState>,
+    req_headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let trace_id = request_trace_id(&req_headers);
+    require_optional_bearer(
+        &req_headers,
+        state.env.metrics_token.as_deref(),
+        "/metrics",
+        &trace_id,
+    )?;
+
+    let snap = state.snapshot_rx.borrow().clone();
+    let body = state.metrics.render_prometheus(&snap, now_unix_secs());
+    let mut res = body.into_response();
+    res.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
+    );
+    Ok(res)
+}
+
+/// `GET /openapi.json` — Embedded `OpenAPI` 3.1.0 specification.
+pub async fn get_openapi_json() -> Response {
+    let mut res = OPENAPI_JSON.into_response();
+    res.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json; charset=utf-8"),
+    );
+    res
+}
+
+/// `GET /docs` — Interactive Scalar `OpenAPI` 3.1 UI.
+pub async fn get_docs_html() -> Html<&'static str> {
+    Html(SCALAR_DOCS_HTML)
+}
+
+/// Fallback handler returning RFC 9457 `404 RESOURCE_NOT_FOUND`.
+pub async fn fallback_not_found(req_headers: HeaderMap, uri: axum::http::Uri) -> ApiError {
+    ApiError::new(
+        ErrorCode::ResourceNotFound,
+        format!(
+            "No route matches '{}'. See /docs or /openapi.json.",
+            uri.path()
+        ),
+        uri.path().to_owned(),
+        request_trace_id(&req_headers),
+    )
+}

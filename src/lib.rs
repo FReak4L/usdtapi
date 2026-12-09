@@ -3,6 +3,7 @@
 //! USDT aggregation REST + SSE API.
 
 pub mod alerts;
+pub mod api;
 pub mod config;
 pub mod convert;
 pub mod domain;
