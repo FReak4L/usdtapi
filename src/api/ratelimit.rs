@@ -15,7 +15,10 @@ use std::time::Instant;
 
 use axum::http::HeaderMap;
 
+use crate::config::{IpNet, is_trusted_proxy};
+
 const MAX_TRACKED_IPS: usize = 50_000;
+const MAX_AUTH_FAIL_IPS: usize = 10_000;
 const AUTH_FAIL_WINDOW_SECS: u64 = 60;
 const AUTH_FAIL_MAX_ATTEMPTS: u32 = 5;
 
@@ -150,16 +153,27 @@ impl RateLimiter {
         None
     }
 
-    /// Record a failed auth attempt for `ip`.
+    /// Record a failed auth attempt for `ip` with bounded `10_000`-entry `DoS` eviction.
     pub fn record_auth_failure(&self, ip: IpAddr) {
         let now = Instant::now();
         let Ok(mut guard) = self.auth_failures.lock() else {
             return;
         };
-        if guard.len() >= 10_000 && !guard.contains_key(&ip) {
+        if guard.len() >= MAX_AUTH_FAIL_IPS && !guard.contains_key(&ip) {
             guard.retain(|_, v| {
                 now.duration_since(v.window_start).as_secs() < AUTH_FAIL_WINDOW_SECS
             });
+            if guard.len() >= MAX_AUTH_FAIL_IPS {
+                // Evict oldest ~25% of entries deterministically so distributed invalid-token
+                // floods cannot cause unbounded memory growth or O(N^2) mutex stalls.
+                let mut by_age: Vec<(IpAddr, Instant)> =
+                    guard.iter().map(|(&k, v)| (k, v.window_start)).collect();
+                by_age.sort_by_key(|(_, ts)| *ts);
+                let drop_n = (MAX_AUTH_FAIL_IPS / 4).max(1);
+                for (old_ip, _) in by_age.into_iter().take(drop_n) {
+                    guard.remove(&old_ip);
+                }
+            }
         }
         let entry = guard.entry(ip).or_insert_with(|| AuthFailWindow {
             failures: 0,
@@ -176,32 +190,45 @@ impl RateLimiter {
 
 /// Extract the true client [`IpAddr`].
 ///
-/// Only honors `X-Forwarded-For` / `X-Real-IP` when the TCP peer is explicitly listed in
-/// `trusted_proxies`, walking `X-Forwarded-For` from the **rightmost** non-trusted hop to
-/// defeat leftmost header spoofing.
+/// Only honors `X-Forwarded-For` / `X-Real-IP` when the TCP peer matches `trusted_proxies`
+/// (exact host or CIDR prefix), walking ALL `X-Forwarded-For` header values in reverse header
+/// and raw-byte token order so multi-header spoofing and non-UTF8 `obs-text` bytes cannot hide
+/// trailing proxy-appended hops. Falls back to `X-Real-IP` ONLY when no `X-Forwarded-For`
+/// header is present at all and rejects trusted-proxy values in `X-Real-IP`.
 pub fn extract_client_ip(
     peer_ip: Option<IpAddr>,
     headers: &HeaderMap,
-    trusted_proxies: &[IpAddr],
+    trusted_proxies: &[IpNet],
 ) -> IpAddr {
     let peer = peer_ip.unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
-    if !trusted_proxies.contains(&peer) {
+    if !is_trusted_proxy(peer, trusted_proxies) {
         return peer;
     }
 
-    if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
-        // Walk rightmost -> leftmost, stopping at the first valid IP that is NOT a trusted proxy.
-        for candidate in xff.rsplit(',').map(str::trim) {
-            if let Ok(ip) = candidate.parse::<IpAddr>()
-                && !trusted_proxies.contains(&ip)
-            {
-                return ip;
+    let xff_values: Vec<_> = headers.get_all("x-forwarded-for").iter().collect();
+    if !xff_values.is_empty() {
+        // Walk reverse header order & reverse raw-byte token order (handles non-UTF8 obs-text safely).
+        for val in xff_values.into_iter().rev() {
+            for token in val.as_bytes().split(|&b| b == b',').rev() {
+                if let Ok(candidate) = std::str::from_utf8(token)
+                    && let Ok(ip) = candidate.trim().parse::<IpAddr>()
+                    && !is_trusted_proxy(ip, trusted_proxies)
+                {
+                    return ip;
+                }
             }
         }
+        // X-Forwarded-For existed: NEVER fall back to X-Real-IP.
+        return peer;
     }
 
-    if let Some(xri) = headers.get("x-real-ip").and_then(|v| v.to_str().ok())
+    if let Some(xri) = headers
+        .get_all("x-real-ip")
+        .iter()
+        .next_back()
+        .and_then(|v| v.to_str().ok())
         && let Ok(ip) = xri.trim().parse::<IpAddr>()
+        && !is_trusted_proxy(ip, trusted_proxies)
     {
         return ip;
     }
@@ -212,6 +239,7 @@ pub fn extract_client_ip(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::Ipv6Addr;
 
     #[test]
     fn token_bucket_enforces_burst_and_emits_ietf_headers() {
@@ -236,21 +264,153 @@ mod tests {
             axum::http::HeaderValue::from_static("1.2.3.4, 203.0.113.9"),
         );
 
+        let trusted = [IpNet::from(IpAddr::V4(Ipv4Addr::LOCALHOST))];
         let untrusted_peer = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7));
         // Untrusted peer -> ignores spoofed XFF completely
         assert_eq!(
-            extract_client_ip(Some(untrusted_peer), &h, &[IpAddr::V4(Ipv4Addr::LOCALHOST)]),
+            extract_client_ip(Some(untrusted_peer), &h, &trusted),
             untrusted_peer
         );
 
         // Trusted reverse proxy -> picks rightmost non-proxy hop (203.0.113.9), ignoring spoofed 1.2.3.4!
         assert_eq!(
+            extract_client_ip(Some(IpAddr::V4(Ipv4Addr::LOCALHOST)), &h, &trusted),
+            IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9))
+        );
+    }
+
+    #[test]
+    fn cidr_trusted_proxies_match_ipv4_and_ipv6_hops() {
+        let trusted = [
+            IpNet::parse("10.0.0.0/8")
+                .unwrap_or_else(|| IpNet::from(IpAddr::V4(Ipv4Addr::LOCALHOST))),
+            IpNet::parse("2001:db8::/32")
+                .unwrap_or_else(|| IpNet::from(IpAddr::V6(Ipv6Addr::LOCALHOST))),
+        ];
+        let mut h = HeaderMap::new();
+        h.insert(
+            "x-forwarded-for",
+            axum::http::HeaderValue::from_static("198.51.100.77, 10.42.0.5, 2001:db8::99"),
+        );
+        // Peer inside 10.0.0.0/8 CIDR; trailing proxy hops in 10/8 and 2001:db8::/32 are skipped.
+        assert_eq!(
+            extract_client_ip(Some(IpAddr::V4(Ipv4Addr::new(10, 1, 2, 3))), &h, &trusted),
+            IpAddr::V4(Ipv4Addr::new(198, 51, 100, 77))
+        );
+    }
+
+    #[test]
+    fn multi_header_xff_uses_rightmost_header_defeating_first_header_spoofing() {
+        let mut h = HeaderMap::new();
+        h.append(
+            "x-forwarded-for",
+            axum::http::HeaderValue::from_static("1.1.1.1"),
+        );
+        h.append(
+            "x-forwarded-for",
+            axum::http::HeaderValue::from_static("2.2.2.2"),
+        );
+        let trusted = [IpNet::from(IpAddr::V4(Ipv4Addr::LOCALHOST))];
+        assert_eq!(
+            extract_client_ip(Some(IpAddr::V4(Ipv4Addr::LOCALHOST)), &h, &trusted),
+            IpAddr::V4(Ipv4Addr::new(2, 2, 2, 2))
+        );
+    }
+
+    #[test]
+    fn obs_text_in_first_xff_header_neither_hides_trailing_hop_nor_falls_back_to_xri() {
+        let trusted = [IpNet::from(IpAddr::V4(Ipv4Addr::LOCALHOST))];
+
+        // Case 1: obs-text in leading token, valid client IP in trailing token -> extracts client IP.
+        let mut h1 = HeaderMap::new();
+        if let Ok(val) = axum::http::HeaderValue::from_bytes(b"\xffbad, 198.51.100.44") {
+            h1.append("x-forwarded-for", val);
+        }
+        h1.insert(
+            "x-real-ip",
+            axum::http::HeaderValue::from_static("203.0.113.1"),
+        );
+        assert_eq!(
+            extract_client_ip(Some(IpAddr::V4(Ipv4Addr::LOCALHOST)), &h1, &trusted),
+            IpAddr::V4(Ipv4Addr::new(198, 51, 100, 44))
+        );
+
+        // Case 2: obs-text-only XFF header -> MUST NOT fall back to spoofed x-real-ip.
+        let mut h2 = HeaderMap::new();
+        if let Ok(val) = axum::http::HeaderValue::from_bytes(b"\xff\xfe-invalid") {
+            h2.append("x-forwarded-for", val);
+        }
+        h2.insert(
+            "x-real-ip",
+            axum::http::HeaderValue::from_static("203.0.113.2"),
+        );
+        assert_eq!(
+            extract_client_ip(Some(IpAddr::V4(Ipv4Addr::LOCALHOST)), &h2, &trusted),
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        );
+    }
+
+    #[test]
+    fn trusted_proxy_only_xff_never_falls_back_to_xri_and_xri_rejects_trusted_proxies() {
+        let trusted = [
+            IpNet::from(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            IpNet::parse("10.0.0.0/8")
+                .unwrap_or_else(|| IpNet::from(IpAddr::V4(Ipv4Addr::LOCALHOST))),
+        ];
+
+        // XFF contains only trusted proxies -> returns peer, NOT x-real-ip.
+        let mut h = HeaderMap::new();
+        h.insert(
+            "x-forwarded-for",
+            axum::http::HeaderValue::from_static("10.0.0.1, 127.0.0.1"),
+        );
+        h.insert(
+            "x-real-ip",
+            axum::http::HeaderValue::from_static("198.51.100.88"),
+        );
+        assert_eq!(
+            extract_client_ip(Some(IpAddr::V4(Ipv4Addr::LOCALHOST)), &h, &trusted),
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        );
+
+        // No XFF, but x-real-ip itself is in trusted_proxies -> rejected, returns peer.
+        let mut h_xri_trusted = HeaderMap::new();
+        h_xri_trusted.insert(
+            "x-real-ip",
+            axum::http::HeaderValue::from_static("10.20.30.40"),
+        );
+        assert_eq!(
             extract_client_ip(
                 Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
-                &h,
-                &[IpAddr::V4(Ipv4Addr::LOCALHOST)]
+                &h_xri_trusted,
+                &trusted
             ),
-            IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9))
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        );
+
+        // No XFF, valid untrusted x-real-ip -> accepted.
+        let mut h_xri_ok = HeaderMap::new();
+        h_xri_ok.insert(
+            "x-real-ip",
+            axum::http::HeaderValue::from_static("203.0.113.55"),
+        );
+        assert_eq!(
+            extract_client_ip(Some(IpAddr::V4(Ipv4Addr::LOCALHOST)), &h_xri_ok, &trusted),
+            IpAddr::V4(Ipv4Addr::new(203, 0, 113, 55))
+        );
+    }
+
+    #[test]
+    fn auth_failures_map_is_strictly_bounded_under_distributed_flood() {
+        let rl = RateLimiter::new();
+        for i in 0..10_500u32 {
+            let ip = IpAddr::V4(Ipv4Addr::from(0x0a00_0000u32 + i));
+            rl.record_auth_failure(ip);
+        }
+        let len = rl.auth_failures.lock().map_or(usize::MAX, |g| g.len());
+        assert!(
+            len <= MAX_AUTH_FAIL_IPS,
+            "auth_failures map exceeded hard DoS cap: {len} > {MAX_AUTH_FAIL_IPS}"
         );
     }
 }

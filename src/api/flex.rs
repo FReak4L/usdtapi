@@ -765,17 +765,19 @@ pub async fn post_convert_batch(
                 error: None,
             }),
             Err(err) if req.strict => {
-                let code = match err {
-                    ConvertError::InvalidAmount => ErrorCode::InvalidQueryParam,
-                    ConvertError::UnsupportedAsset(_) => ErrorCode::UnsupportedAsset,
-                    ConvertError::MarketDataUnavailable(_) => ErrorCode::UpstreamUnavailable,
+                let (code, retry_after) = match err {
+                    ConvertError::InvalidAmount => (ErrorCode::InvalidQueryParam, None),
+                    ConvertError::UnsupportedAsset(_) => (ErrorCode::UnsupportedAsset, None),
+                    ConvertError::MarketDataUnavailable(_) => {
+                        (ErrorCode::UpstreamUnavailable, Some(10))
+                    }
                 };
-                return Err(ApiError::new(
-                    code,
-                    err.to_string(),
-                    "/api/v1/convert/batch",
-                    trace_id,
-                ));
+                let mut api_err =
+                    ApiError::new(code, err.to_string(), "/api/v1/convert/batch", trace_id);
+                if let Some(secs) = retry_after {
+                    api_err = api_err.with_retry_after(secs);
+                }
+                return Err(api_err);
             }
             Err(err) => outcomes.push(BatchConvertItemOutcome {
                 id: item.id,
@@ -800,9 +802,9 @@ pub async fn post_convert_batch(
 // RFC 4180 CSV Export Helper (Formula-Injection Safe)
 // ---------------------------------------------------------------------------
 
-/// Escape a single CSV cell per RFC 4180 while neutralizing spreadsheet formula prefixes (`=+-@`).
+/// Escape a single CSV cell per RFC 4180 while neutralizing spreadsheet formula prefixes (`=+-@\t\r`).
 pub fn csv_escape(cell: &str) -> String {
-    let safe = if cell.starts_with(['=', '+', '-', '@']) {
+    let safe = if cell.starts_with(['=', '+', '-', '@', '\t', '\r']) {
         format!("'{cell}")
     } else {
         cell.to_owned()
@@ -829,4 +831,20 @@ pub fn csv_response(body: String, filename: &str) -> Response {
         res.headers_mut().insert(header::CONTENT_DISPOSITION, disp);
     }
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn csv_escape_neutralizes_all_spreadsheet_formula_prefixes_including_tab_and_cr() {
+        assert_eq!(csv_escape("=CMD|' /C calc'!A0"), "'=CMD|' /C calc'!A0");
+        assert_eq!(csv_escape("+1+1"), "'+1+1");
+        assert_eq!(csv_escape("-2+3"), "'-2+3");
+        assert_eq!(csv_escape("@SUM(1,2)"), "\"'@SUM(1,2)\"");
+        assert_eq!(csv_escape("\t=1+1"), "'\t=1+1");
+        assert_eq!(csv_escape("\r=1+1"), "\"'\r=1+1\"");
+        assert_eq!(csv_escape("normal_value"), "normal_value");
+    }
 }

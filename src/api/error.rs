@@ -20,8 +20,12 @@ pub enum ErrorCode {
     AuthMissingOrInvalid,
     AdminApiDisabled,
     ResourceNotFound,
+    MethodNotAllowed,
+    RequestTimeout,
     PollInProgress,
     PayloadTooLarge,
+    UnsupportedMediaType,
+    MalformedJson,
     ConfigOutOfBounds,
     WebhookUrlBlocked,
     RateLimitExceeded,
@@ -33,14 +37,18 @@ pub enum ErrorCode {
 
 impl ErrorCode {
     /// Complete list of all error codes (used by `tests/openapi_contract.rs` to prevent doc drift).
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 18] = [
         Self::InvalidQueryParam,
         Self::UnsupportedAsset,
         Self::AuthMissingOrInvalid,
         Self::AdminApiDisabled,
         Self::ResourceNotFound,
+        Self::MethodNotAllowed,
+        Self::RequestTimeout,
         Self::PollInProgress,
         Self::PayloadTooLarge,
+        Self::UnsupportedMediaType,
+        Self::MalformedJson,
         Self::ConfigOutOfBounds,
         Self::WebhookUrlBlocked,
         Self::RateLimitExceeded,
@@ -57,8 +65,12 @@ impl ErrorCode {
             Self::AuthMissingOrInvalid => "AUTH_MISSING_OR_INVALID",
             Self::AdminApiDisabled => "ADMIN_API_DISABLED",
             Self::ResourceNotFound => "RESOURCE_NOT_FOUND",
+            Self::MethodNotAllowed => "METHOD_NOT_ALLOWED",
+            Self::RequestTimeout => "REQUEST_TIMEOUT",
             Self::PollInProgress => "POLL_IN_PROGRESS",
             Self::PayloadTooLarge => "PAYLOAD_TOO_LARGE",
+            Self::UnsupportedMediaType => "UNSUPPORTED_MEDIA_TYPE",
+            Self::MalformedJson => "MALFORMED_JSON",
             Self::ConfigOutOfBounds => "CONFIG_OUT_OF_BOUNDS",
             Self::WebhookUrlBlocked => "WEBHOOK_URL_BLOCKED",
             Self::RateLimitExceeded => "RATE_LIMIT_EXCEEDED",
@@ -76,8 +88,12 @@ impl ErrorCode {
             Self::AuthMissingOrInvalid => "auth-missing-or-invalid",
             Self::AdminApiDisabled => "admin-api-disabled",
             Self::ResourceNotFound => "resource-not-found",
+            Self::MethodNotAllowed => "method-not-allowed",
+            Self::RequestTimeout => "request-timeout",
             Self::PollInProgress => "poll-in-progress",
             Self::PayloadTooLarge => "payload-too-large",
+            Self::UnsupportedMediaType => "unsupported-media-type",
+            Self::MalformedJson => "malformed-json",
             Self::ConfigOutOfBounds => "config-out-of-bounds",
             Self::WebhookUrlBlocked => "webhook-url-blocked",
             Self::RateLimitExceeded => "rate-limit-exceeded",
@@ -94,9 +110,14 @@ impl ErrorCode {
             Self::AuthMissingOrInvalid => StatusCode::UNAUTHORIZED,
             Self::AdminApiDisabled => StatusCode::FORBIDDEN,
             Self::ResourceNotFound => StatusCode::NOT_FOUND,
+            Self::MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
+            Self::RequestTimeout => StatusCode::REQUEST_TIMEOUT,
             Self::PollInProgress => StatusCode::CONFLICT,
             Self::PayloadTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
-            Self::ConfigOutOfBounds | Self::WebhookUrlBlocked => StatusCode::UNPROCESSABLE_ENTITY,
+            Self::UnsupportedMediaType => StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            Self::MalformedJson | Self::ConfigOutOfBounds | Self::WebhookUrlBlocked => {
+                StatusCode::UNPROCESSABLE_ENTITY
+            }
             Self::RateLimitExceeded => StatusCode::TOO_MANY_REQUESTS,
             Self::SseLimitReached | Self::QuorumNotMet | Self::UpstreamUnavailable => {
                 StatusCode::SERVICE_UNAVAILABLE
@@ -112,8 +133,12 @@ impl ErrorCode {
             Self::AuthMissingOrInvalid => "Missing or Invalid Authentication",
             Self::AdminApiDisabled => "Admin API Disabled (Fail-Closed)",
             Self::ResourceNotFound => "Resource Not Found",
+            Self::MethodNotAllowed => "Method Not Allowed",
+            Self::RequestTimeout => "Request Timeout",
             Self::PollInProgress => "Manual Poll Already In Progress or Cooling Down",
             Self::PayloadTooLarge => "Request Payload Too Large",
+            Self::UnsupportedMediaType => "Unsupported Media Type",
+            Self::MalformedJson => "Malformed JSON Body",
             Self::ConfigOutOfBounds => "Configuration Value Out of Safety Bounds",
             Self::WebhookUrlBlocked => "Webhook URL Blocked by Anti-SSRF Policy",
             Self::RateLimitExceeded => "Rate Limit Exceeded",
@@ -127,7 +152,8 @@ impl ErrorCode {
     pub const fn retryable(self) -> bool {
         matches!(
             self,
-            Self::PollInProgress
+            Self::RequestTimeout
+                | Self::PollInProgress
                 | Self::RateLimitExceeded
                 | Self::SseLimitReached
                 | Self::QuorumNotMet
@@ -279,19 +305,47 @@ where
         match axum::Json::<T>::from_request(req, state).await {
             Ok(axum::Json(val)) => Ok(Self(val)),
             Err(rejection) => {
-                let st = rejection.status();
-                let code = if st == StatusCode::PAYLOAD_TOO_LARGE {
-                    ErrorCode::PayloadTooLarge
-                } else {
-                    ErrorCode::InvalidQueryParam
-                };
-                Err(ApiError::new(
-                    code,
-                    format!("Malformed or invalid JSON request body ({})", st.as_u16()),
-                    instance,
-                    trace_id,
-                )
-                .with_status(st))
+                use axum::extract::rejection::JsonRejection;
+                match rejection {
+                    JsonRejection::MissingJsonContentType(_) => Err(ApiError::new(
+                        ErrorCode::UnsupportedMediaType,
+                        "Expected request with `Content-Type: application/json`.",
+                        instance,
+                        trace_id,
+                    )),
+                    JsonRejection::JsonDataError(_) | JsonRejection::JsonSyntaxError(_) => {
+                        Err(ApiError::new(
+                            ErrorCode::MalformedJson,
+                            "Malformed or invalid JSON request body.",
+                            instance,
+                            trace_id,
+                        ))
+                    }
+                    JsonRejection::BytesRejection(ref bytes_err)
+                        if bytes_err.status() == StatusCode::PAYLOAD_TOO_LARGE =>
+                    {
+                        Err(ApiError::new(
+                            ErrorCode::PayloadTooLarge,
+                            "Request body exceeds maximum allowed size of 16 KiB.",
+                            instance,
+                            trace_id,
+                        ))
+                    }
+                    other => {
+                        let st = other.status();
+                        let code = if st == StatusCode::PAYLOAD_TOO_LARGE {
+                            ErrorCode::PayloadTooLarge
+                        } else {
+                            ErrorCode::MalformedJson
+                        };
+                        Err(ApiError::new(
+                            code,
+                            format!("Malformed or invalid JSON request body ({})", st.as_u16()),
+                            instance,
+                            trace_id,
+                        ))
+                    }
+                }
             }
         }
     }

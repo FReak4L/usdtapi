@@ -2,20 +2,23 @@
 //! HTTP handlers for all public market, converter, history, SSE, alert, admin,
 //! observability, and documentation routes.
 
+use std::net::SocketAddr;
+
 use axum::Json;
-use axum::extract::{Extension, State};
+use axum::extract::{ConnectInfo, Extension, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 
 use crate::alerts::{
-    CreateAlertRequest, TriggeredAlert, build_webhook_client, deliver_webhook_with_retry,
-    snapshot_asset_prices, validate_webhook_url,
+    CreateAlertRequest, TriggeredAlert, deliver_webhook_with_retry, snapshot_asset_prices,
+    validate_webhook_url,
 };
 use crate::api::AppState;
 use crate::api::auth::{AdminActor, require_optional_bearer};
 use crate::api::error::{ApiError, ApiJson, ApiPath, ApiQuery, ErrorCode};
 use crate::api::flex::{csv_escape, csv_response};
+use crate::api::ratelimit::extract_client_ip;
 use crate::api::stream::{SseFilter, subscribe_sse};
 use crate::config::{RuntimeConfig, RuntimeConfigPatch, SourcePatch, ValidationViolation};
 use crate::convert::{ConversionMetric, ConvertError, convert_assets};
@@ -950,7 +953,10 @@ pub async fn get_stream(
     };
 
     let max_clients = state.config_rx.borrow().http.max_sse_clients;
-    let snap = state.snapshot_rx.borrow().clone();
+
+    // Subscribe to live broadcast BEFORE reading replay ring & current snapshot so zero
+    // events published during replay can be missed (overlaps are deduplicated in MarketSseStream).
+    let event_rx = state.poller.subscribe_events();
 
     let mut initial_events = Vec::new();
     let last_event_id = req_headers
@@ -962,7 +968,14 @@ pub async fn get_stream(
         initial_events.extend(state.poller.replay_events_since(last_id).await);
     }
 
-    if initial_events.is_empty() {
+    let snap = state.snapshot_rx.borrow().clone();
+    let should_emit_snapshot = match last_event_id {
+        None => true,
+        // Avoid emitting a duplicate snapshot when the client is already at or beyond snap.version
+        // or when replay_events_since already supplied missed updates.
+        Some(last_id) => initial_events.is_empty() && snap.version > last_id,
+    };
+    if should_emit_snapshot {
         initial_events.push(MarketStreamEvent {
             event: "snapshot".to_owned(),
             version: snap.version,
@@ -976,11 +989,12 @@ pub async fn get_stream(
     }
 
     let sse = subscribe_sse(
-        &state.event_tx,
+        event_rx,
         state.shutdown_rx.clone(),
         state.metrics.clone(),
         max_clients,
         initial_events,
+        last_event_id.unwrap_or(0),
         filter,
     )
     .ok_or_else(|| {
@@ -1218,15 +1232,14 @@ pub async fn test_alert(
     let signed = secret.is_some_and(|s| !s.is_empty());
 
     let delivered = if has_webhook {
-        let wc = build_webhook_client().map_err(|_| {
-            ApiError::new(
-                ErrorCode::InternalError,
-                "Failed to initialize SSRF-hardened webhook client.",
-                &instance,
-                trace_id.clone(),
-            )
-        })?;
-        deliver_webhook_with_retry(&wc, &synthetic, secret, "usdtapi.alert.test", 1).await
+        deliver_webhook_with_retry(
+            &state.webhook_client,
+            &synthetic,
+            secret,
+            "usdtapi.alert.test",
+            1,
+        )
+        .await
     } else {
         false
     };
@@ -1616,18 +1629,40 @@ pub async fn health_ready(
     .into_response())
 }
 
-/// `GET /metrics` — Prometheus Exposition Format `0.0.4` (optionally Bearer protected).
+/// `GET /metrics` — Prometheus Exposition Format `0.0.4` (optionally Bearer protected with brute-force lockout).
 pub async fn get_metrics(
     State(state): State<AppState>,
     req_headers: HeaderMap,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
 ) -> Result<Response, ApiError> {
     let trace_id = request_trace_id(&req_headers);
-    require_optional_bearer(
-        &req_headers,
-        state.env.metrics_token.as_deref(),
-        "/metrics",
-        &trace_id,
-    )?;
+    if state.env.metrics_token.is_some() {
+        let client_ip = extract_client_ip(
+            peer.map(|Extension(ci)| ci.0.ip()),
+            &req_headers,
+            &state.env.trusted_proxies,
+        );
+        if let Some(retry_sec) = state.rate_limiter.check_auth_lockout(client_ip) {
+            return Err(ApiError::new(
+                ErrorCode::RateLimitExceeded,
+                format!("Too many failed authentication attempts. Retry after {retry_sec}s."),
+                "/metrics",
+                trace_id,
+            )
+            .with_retry_after(retry_sec));
+        }
+        if let Err(err) = require_optional_bearer(
+            &req_headers,
+            state.env.metrics_token.as_deref(),
+            "/metrics",
+            &trace_id,
+        ) {
+            if err.code == ErrorCode::AuthMissingOrInvalid {
+                state.rate_limiter.record_auth_failure(client_ip);
+            }
+            return Err(err);
+        }
+    }
 
     let snap = state.snapshot_rx.borrow().clone();
     let body = state.metrics.render_prometheus(&snap, now_unix_secs());

@@ -1010,6 +1010,14 @@ impl MarketPoller {
         }
     }
 
+    /// Subscribe to live SSE broadcast events.
+    ///
+    /// Callers implementing `Last-Event-ID` replay MUST subscribe **before** calling
+    /// [`Self::replay_events_since`] so no events published during replay are missed.
+    pub fn subscribe_events(&self) -> broadcast::Receiver<MarketStreamEvent> {
+        self.event_tx.subscribe()
+    }
+
     /// Return all buffered SSE events strictly newer than `last_event_id` (bounded at 64).
     pub async fn replay_events_since(&self, last_event_id: u64) -> Vec<MarketStreamEvent> {
         let inner = self.inner.lock().await;

@@ -304,21 +304,32 @@ async fn rate_limit_and_metrics_middleware(
                 trace_id,
             )
             .into_response(),
-            StatusCode::METHOD_NOT_ALLOWED => ApiError::new(
-                ErrorCode::InvalidQueryParam,
-                "HTTP method not allowed for this route.",
-                path,
-                trace_id,
-            )
-            .with_status(StatusCode::METHOD_NOT_ALLOWED)
-            .into_response(),
+            StatusCode::METHOD_NOT_ALLOWED => {
+                // RFC 9110 §15.5.6: 405 Method Not Allowed MUST preserve the Allow header.
+                let allow_vals: Vec<HeaderValue> = res
+                    .headers()
+                    .get_all(header::ALLOW)
+                    .iter()
+                    .cloned()
+                    .collect();
+                let mut problem = ApiError::new(
+                    ErrorCode::MethodNotAllowed,
+                    "HTTP method not allowed for this route.",
+                    path,
+                    trace_id,
+                )
+                .into_response();
+                for val in allow_vals {
+                    problem.headers_mut().append(header::ALLOW, val);
+                }
+                problem
+            }
             StatusCode::REQUEST_TIMEOUT => ApiError::new(
-                ErrorCode::InternalError,
+                ErrorCode::RequestTimeout,
                 "Request timed out after 30s.",
                 path,
                 trace_id,
             )
-            .with_status(StatusCode::REQUEST_TIMEOUT)
             .into_response(),
             StatusCode::INTERNAL_SERVER_ERROR => ApiError::new(
                 ErrorCode::InternalError,

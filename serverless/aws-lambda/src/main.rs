@@ -24,6 +24,7 @@ use tokio::sync::{Mutex, broadcast, watch};
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
+use usdtapi::alerts::build_webhook_client;
 use usdtapi::api::AppState;
 use usdtapi::api::metrics::MetricsRegistry;
 use usdtapi::api::ratelimit::RateLimiter;
@@ -78,6 +79,7 @@ async fn run() -> Result<(), String> {
         .map_err(|e| format!("failed to load runtime config: {e}"))?;
 
     let client = build_http_client(env_cfg.upstream_proxy_url.as_deref())?;
+    let webhook_client = build_webhook_client()?;
 
     let (snapshot_tx, snapshot_rx) =
         watch::channel(Arc::new(MarketSnapshot::empty(now_unix_secs())));
@@ -109,6 +111,7 @@ async fn run() -> Result<(), String> {
         poller_settings_tx,
         rate_limiter: Arc::new(RateLimiter::new()),
         metrics,
+        webhook_client,
     };
 
     let app = build_lambda_router(state, refresh_sec);
@@ -339,6 +342,7 @@ mod tests {
             poller_settings_tx,
             rate_limiter: Arc::new(RateLimiter::new()),
             metrics: Arc::new(MetricsRegistry::new()),
+            webhook_client: build_webhook_client().expect("webhook client"),
         };
 
         TestHarness {

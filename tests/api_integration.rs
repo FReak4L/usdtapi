@@ -12,11 +12,12 @@ use axum::http::{Request, StatusCode, header};
 use tokio::sync::{Mutex, broadcast, watch};
 use tower::ServiceExt;
 
+use usdtapi::alerts::build_webhook_client;
 use usdtapi::api::AppState;
 use usdtapi::api::metrics::MetricsRegistry;
 use usdtapi::api::ratelimit::RateLimiter;
 use usdtapi::api::router::build_router;
-use usdtapi::config::{EnvConfig, RuntimeConfig};
+use usdtapi::config::{EnvConfig, IpNet, RuntimeConfig};
 use usdtapi::domain::{
     AssetCategory, CircuitState, CryptoAsset, MarketSnapshot, RawExchangeQuote, SourceHealth,
     SourceId, SourceTier, TgjuAsset,
@@ -204,7 +205,7 @@ fn build_test_app_full(
         metrics_token: None,
         webhook_secret: None,
         upstream_proxy_url: None,
-        trusted_proxies: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+        trusted_proxies: vec![IpNet::from(IpAddr::V4(Ipv4Addr::LOCALHOST))],
         log_format: "text".to_owned(),
         cors_origins: "*".to_owned(),
     };
@@ -223,6 +224,7 @@ fn build_test_app_full(
         poller_settings_tx,
         rate_limiter: Arc::new(RateLimiter::new()),
         metrics: Arc::clone(&metrics),
+        webhook_client: build_webhook_client().expect("webhook client"),
     };
 
     (
@@ -548,9 +550,10 @@ async fn extractor_and_method_rejections_return_rfc9457_problem_json() {
         "INVALID_QUERY_PARAM"
     );
 
-    // Unsupported HTTP method DELETE /api/v1/usdt -> RFC 9457 405
+    // Unsupported HTTP method POST /api/v1/usdt -> RFC 9457 405 WITH preserved Allow header
     let bad_method = app
-        .oneshot(Request::delete("/api/v1/usdt").body(Body::empty()).unwrap())
+        .clone()
+        .oneshot(Request::post("/api/v1/usdt").body(Body::empty()).unwrap())
         .await
         .unwrap();
     assert_eq!(bad_method.status(), StatusCode::METHOD_NOT_ALLOWED);
@@ -563,6 +566,66 @@ async fn extractor_and_method_rejections_return_rfc9457_problem_json() {
             .unwrap(),
         "application/problem+json; charset=utf-8"
     );
+    let allow = bad_method
+        .headers()
+        .get(header::ALLOW)
+        .expect("405 MUST preserve Allow header per RFC 9110 §15.5.6")
+        .to_str()
+        .unwrap();
+    assert!(
+        allow.contains("GET"),
+        "expected Allow header to list GET, got: {allow}"
+    );
+    let bad_method_json = read_json(bad_method).await;
+    assert_eq!(bad_method_json["error_code"], "METHOD_NOT_ALLOWED");
+    assert_eq!(bad_method_json["status"], 405);
+
+    // Bad Content-Type on JSON endpoint -> RFC 9457 415 UNSUPPORTED_MEDIA_TYPE
+    let bad_ct = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/convert/batch")
+                .header(header::CONTENT_TYPE, "text/plain")
+                .body(Body::from(r#"{"items":[]}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_ct.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    let bad_ct_json = read_json(bad_ct).await;
+    assert_eq!(bad_ct_json["error_code"], "UNSUPPORTED_MEDIA_TYPE");
+    assert_eq!(bad_ct_json["status"], 415);
+
+    // Malformed JSON syntax -> RFC 9457 422 MALFORMED_JSON
+    let bad_syntax = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/convert/batch")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from("{not-valid-json"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_syntax.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let bad_syntax_json = read_json(bad_syntax).await;
+    assert_eq!(bad_syntax_json["error_code"], "MALFORMED_JSON");
+    assert_eq!(bad_syntax_json["status"], 422);
+
+    // Invalid JSON schema/data -> RFC 9457 422 MALFORMED_JSON
+    let bad_data = app
+        .oneshot(
+            Request::post("/api/v1/convert/batch")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"items":"not-an-array"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_data.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let bad_data_json = read_json(bad_data).await;
+    assert_eq!(bad_data_json["error_code"], "MALFORMED_JSON");
+    assert_eq!(bad_data_json["status"], 422);
 }
 
 #[tokio::test]
@@ -627,6 +690,41 @@ async fn sse_stream_terminates_cleanly_on_shutdown_and_decrements_clients() {
     let text = String::from_utf8(bytes.to_vec()).unwrap();
     assert!(text.contains("event: snapshot"));
     assert_eq!(metrics.sse_active_clients.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn sse_last_event_id_matching_current_snapshot_suppresses_duplicate_snapshot() {
+    use std::time::Duration;
+
+    let (app, _store, _metrics, shutdown_tx, snap_tx) = build_test_app_full(None);
+    let current_version = snap_tx.borrow().version;
+
+    // Client reconnects already holding `current_version` via Last-Event-ID.
+    let res = app
+        .oneshot(
+            Request::get("/api/v1/stream")
+                .header("last-event-id", current_version.to_string())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+
+    let _ = shutdown_tx.send(true);
+    let bytes = tokio::time::timeout(
+        Duration::from_secs(2),
+        axum::body::to_bytes(res.into_body(), 1024 * 1024),
+    )
+    .await
+    .expect("SSE stream did not close on shutdown")
+    .expect("SSE body bytes");
+
+    let text = String::from_utf8(bytes.to_vec()).unwrap();
+    assert!(
+        !text.contains("event: snapshot"),
+        "expected no duplicate snapshot when Last-Event-ID == current snapshot version, got: {text}"
+    );
 }
 
 #[tokio::test]

@@ -110,15 +110,30 @@ pub fn require_admin_bearer(
 }
 
 /// Optional Bearer check for `/metrics` when `USDTAPI_METRICS_TOKEN` (`>= 32` bytes) is set.
+///
+/// Fail-closed: if a non-empty token shorter than `MIN_ADMIN_KEY_LEN` (32 bytes) is configured
+/// programmatically, returns `403 ADMIN_API_DISABLED` rather than silently allowing open access.
 pub fn require_optional_bearer(
     headers: &HeaderMap,
     expected_token: Option<&str>,
     instance: &str,
     trace_id: &str,
 ) -> Result<(), ApiError> {
-    let Some(expected) = expected_token.filter(|s| s.len() >= MIN_ADMIN_KEY_LEN) else {
+    let Some(raw_expected) = expected_token else {
         return Ok(());
     };
+    if raw_expected.is_empty() {
+        return Ok(());
+    }
+    let expected = raw_expected.trim();
+    if expected.len() < MIN_ADMIN_KEY_LEN {
+        return Err(ApiError::new(
+            ErrorCode::AdminApiDisabled,
+            "Metrics authentication is misconfigured (USDTAPI_METRICS_TOKEN must be at least 32 bytes).",
+            instance,
+            trace_id,
+        ));
+    }
     let provided = extract_bearer(headers).ok_or_else(|| {
         ApiError::new(
             ErrorCode::AuthMissingOrInvalid,
@@ -178,5 +193,25 @@ mod tests {
         assert!(
             require_admin_bearer(&h, Some("0123456789abcdef0123456789abcdef"), "/", "t").is_ok()
         );
+    }
+
+    #[test]
+    fn require_optional_bearer_fails_closed_on_short_token() {
+        let empty_headers = HeaderMap::new();
+        // Unset or empty -> open access allowed.
+        assert!(require_optional_bearer(&empty_headers, None, "/metrics", "t").is_ok());
+        assert!(require_optional_bearer(&empty_headers, Some(""), "/metrics", "t").is_ok());
+
+        // Non-empty short token (< 32 bytes) -> MUST fail closed (403), NEVER allow open access!
+        let err =
+            require_optional_bearer(&empty_headers, Some("short-token"), "/metrics", "t").err();
+        assert!(err.is_some());
+        if let Some(api_err) = err {
+            assert_eq!(api_err.code, ErrorCode::AdminApiDisabled);
+        }
+
+        // Whitespace-only non-empty token -> also fails closed!
+        let ws_err = require_optional_bearer(&empty_headers, Some("   "), "/metrics", "t").err();
+        assert!(ws_err.is_some());
     }
 }

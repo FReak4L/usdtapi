@@ -87,11 +87,12 @@ fn make_next_future(
     })
 }
 
-/// Zero-spawn SSE stream with RAII active-client decrement, replay queue, and delta filtering.
+/// Zero-spawn SSE stream with RAII active-client decrement, replay queue, version dedup, and delta filtering.
 pub struct MarketSseStream {
     pending_queue: VecDeque<MarketStreamEvent>,
     inflight: Option<NextEventFuture>,
     filter: SseFilter,
+    last_sent_version: u64,
     last_emitted_median: Option<i64>,
     metrics: Arc<MetricsRegistry>,
 }
@@ -100,6 +101,7 @@ impl fmt::Debug for MarketSseStream {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("MarketSseStream")
             .field("pending_len", &self.pending_queue.len())
+            .field("last_sent_version", &self.last_sent_version)
             .field("active", &self.inflight.is_some())
             .field("min_delta_bps", &self.filter.min_delta_bps)
             .finish_non_exhaustive()
@@ -121,6 +123,10 @@ impl Stream for MarketSseStream {
         let this = self.get_mut();
 
         while let Some(queued) = this.pending_queue.pop_front() {
+            if queued.version > 0 && queued.version <= this.last_sent_version {
+                continue;
+            }
+            this.last_sent_version = this.last_sent_version.max(queued.version);
             if !this.filter.allows(&queued, this.last_emitted_median) {
                 continue;
             }
@@ -151,6 +157,10 @@ impl Stream for MarketSseStream {
                 }
                 Poll::Ready((Some(Ok(ev)), rx, shutdown)) => {
                     this.inflight = Some(make_next_future(rx, shutdown));
+                    if ev.version > 0 && ev.version <= this.last_sent_version {
+                        continue;
+                    }
+                    this.last_sent_version = this.last_sent_version.max(ev.version);
                     if !this.filter.allows(&ev, this.last_emitted_median) {
                         continue;
                     }
@@ -178,13 +188,17 @@ impl Stream for MarketSseStream {
     }
 }
 
-/// Build an Axum [`Sse`] stream if active subscribers are below `max_clients`.
+/// Build an Axum [`Sse`] stream from a pre-subscribed `event_rx` if active subscribers are below `max_clients`.
+///
+/// Accepts an already-subscribed [`broadcast::Receiver`] (subscribe-before-replay) and deduplicates
+/// any broadcast events whose `version <= last_sent_version`.
 pub fn subscribe_sse(
-    event_tx: &broadcast::Sender<MarketStreamEvent>,
+    event_rx: broadcast::Receiver<MarketStreamEvent>,
     shutdown_rx: watch::Receiver<bool>,
     metrics: Arc<MetricsRegistry>,
     max_clients: usize,
     initial_events: Vec<MarketStreamEvent>,
+    initial_last_sent_version: u64,
     filter: SseFilter,
 ) -> Option<Sse<KeepAliveStream<MarketSseStream>>> {
     if *shutdown_rx.borrow() {
@@ -197,11 +211,11 @@ pub fn subscribe_sse(
         return None;
     }
 
-    let rx = event_tx.subscribe();
     let stream = MarketSseStream {
         pending_queue: VecDeque::from(initial_events),
-        inflight: Some(make_next_future(rx, shutdown_rx)),
+        inflight: Some(make_next_future(event_rx, shutdown_rx)),
         filter,
+        last_sent_version: initial_last_sent_version,
         last_emitted_median: None,
         metrics,
     };
@@ -213,4 +227,71 @@ pub fn subscribe_sse(
                 .text("keep-alive"),
         ),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::response::IntoResponse;
+
+    fn sample_event(event: &str, version: u64, median: i64) -> MarketStreamEvent {
+        MarketStreamEvent {
+            event: event.to_owned(),
+            version,
+            fetched_at_utc: "2026-12-09T00:00:00Z".to_owned(),
+            median_toman: Some(median),
+            best_buy_toman: Some(median),
+            best_sell_toman: Some(median),
+            trusted_count: 3,
+            quorum_ok: true,
+        }
+    }
+
+    #[tokio::test]
+    async fn subscribe_before_replay_deduplicates_overlapping_broadcast_versions() {
+        let (tx, _) = broadcast::channel::<MarketStreamEvent>(16);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let metrics = Arc::new(MetricsRegistry::new());
+
+        // 1. Subscribe BEFORE replay (so live v5 & v6 are buffered in rx).
+        let rx = tx.subscribe();
+
+        // 2. Concurrent publish of v5 happens while replay runs; v5 appears in BOTH replay and rx!
+        let _ = tx.send(sample_event("market_update", 5, 300_500));
+        let _ = tx.send(sample_event("market_update", 6, 300_600));
+
+        // Replayed events since Last-Event-ID=3 include v4 and overlapping v5.
+        let initial_events = vec![
+            sample_event("market_update", 4, 300_400),
+            sample_event("market_update", 5, 300_500),
+        ];
+
+        let sse = subscribe_sse(
+            rx,
+            shutdown_rx,
+            Arc::clone(&metrics),
+            10,
+            initial_events,
+            3,
+            SseFilter::default(),
+        );
+        assert!(sse.is_some());
+        let Some(sse) = sse else {
+            return;
+        };
+
+        // Dropping tx closes the broadcast channel AFTER rx drains buffered v5 & v6.
+        drop(tx);
+        let _keep_shutdown_alive = shutdown_tx;
+        let res = sse.into_response();
+        let bytes = axum::body::to_bytes(res.into_body(), 1024 * 1024)
+            .await
+            .unwrap_or_default();
+        let body = String::from_utf8(bytes.to_vec()).unwrap_or_default();
+
+        // v4, v5, v6 must each appear ONCE (v5 deduplicated, v6 not missed!).
+        assert_eq!(body.matches("id: 4\n").count(), 1, "body={body}");
+        assert_eq!(body.matches("id: 5\n").count(), 1, "body={body}");
+        assert_eq!(body.matches("id: 6\n").count(), 1, "body={body}");
+    }
 }

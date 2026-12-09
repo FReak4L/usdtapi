@@ -325,10 +325,46 @@ pub async fn deliver_webhook(client: &Client, alert: &TriggeredAlert) -> bool {
     deliver_webhook_with_retry(client, alert, None, "usdtapi.alert.triggered", 1).await
 }
 
+/// Classify whether a non-2xx HTTP status from a webhook receiver is transient and safe to retry.
+///
+/// Retries ONLY `408 Request Timeout`, `429 Too Many Requests`, and `5xx` server errors.
+/// Never retries `3xx` redirects (permanent because `redirect::Policy::none()`) or other `4xx` errors.
+pub const fn is_retryable_webhook_status(status: u16) -> bool {
+    matches!(status, 408 | 429 | 500..=599)
+}
+
+/// Deterministic delivery identifier stable across retries of the same fired alert,
+/// enabling receiver-side idempotency via `X-UsdtApi-Delivery-Id`.
+pub fn webhook_delivery_id(alert: &TriggeredAlert) -> String {
+    format!("dlv_{}_{}", alert.alert_id, alert.fired_at_unix)
+}
+
+/// Construct outbound webhook metadata and optional HMAC-SHA256 headers for a specific delivery attempt.
+pub fn build_webhook_delivery_headers(
+    delivery_id: &str,
+    timestamp: &str,
+    attempt: u8,
+    payload_json: &str,
+    secret: Option<&str>,
+) -> Vec<(&'static str, String)> {
+    let mut headers = Vec::with_capacity(4);
+    headers.push(("X-UsdtApi-Timestamp", timestamp.to_owned()));
+    headers.push(("X-UsdtApi-Delivery-Id", delivery_id.to_owned()));
+    headers.push(("X-UsdtApi-Attempt", attempt.to_string()));
+    if let Some(sec) = secret
+        && !sec.is_empty()
+    {
+        let signing_input = format!("{timestamp}.{payload_json}");
+        let sig = hmac_sha256_hex(sec.as_bytes(), signing_input.as_bytes());
+        headers.push(("X-UsdtApi-Signature-256", format!("sha256={sig}")));
+    }
+    headers
+}
+
 /// Production webhook delivery with:
 /// - Pure-Rust RFC 2104 **HMAC-SHA256** signature (`X-UsdtApi-Signature-256: sha256=...`) when `secret` is set
-/// - Replay-protection headers (`X-UsdtApi-Timestamp`, `X-UsdtApi-Delivery-Id`)
-/// - Up to `max_attempts` (capped `1..=3`) exponential retries (`500ms`, `1500ms`) strictly on `5xx`/network errors
+/// - Stable idempotency & replay headers (`X-UsdtApi-Timestamp`, `X-UsdtApi-Delivery-Id`, `X-UsdtApi-Attempt`)
+/// - Up to `max_attempts` (capped `1..=3`) exponential retries (`500ms`, `1500ms`) on `408`/`429`/`5xx`/network errors
 /// - Re-validation of `webhook_url` & connect-time [`SsrfSafeDnsResolver`] on every attempt.
 #[cfg(feature = "server")]
 pub async fn deliver_webhook_with_retry(
@@ -358,6 +394,10 @@ pub async fn deliver_webhook_with_retry(
         return false;
     };
 
+    // Compute timestamp & delivery_id ONCE before retrying so receivers can deduplicate retries.
+    let ts_str = alert.fired_at_unix.to_string();
+    let delivery_id = webhook_delivery_id(alert);
+
     for attempt in 1..=attempts {
         let Ok(validated) = validate_webhook_url(url) else {
             warn!(
@@ -367,22 +407,15 @@ pub async fn deliver_webhook_with_retry(
             return false;
         };
 
-        let ts_str = alert.fired_at_unix.to_string();
-        let delivery_id = format!("dlv_{}_{}_{}", alert.alert_id, alert.fired_at_unix, attempt);
-
         let mut req = client
             .post(&validated)
             .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .header("X-UsdtApi-Timestamp", &ts_str)
-            .header("X-UsdtApi-Delivery-Id", &delivery_id)
             .body(payload_json.clone());
 
-        if let Some(sec) = secret
-            && !sec.is_empty()
+        for (name, val) in
+            build_webhook_delivery_headers(&delivery_id, &ts_str, attempt, &payload_json, secret)
         {
-            let signing_input = format!("{ts_str}.{payload_json}");
-            let sig = hmac_sha256_hex(sec.as_bytes(), signing_input.as_bytes());
-            req = req.header("X-UsdtApi-Signature-256", format!("sha256={sig}"));
+            req = req.header(name, val);
         }
 
         match req.send().await {
@@ -393,8 +426,7 @@ pub async fn deliver_webhook_with_retry(
                     alert_id = alert.alert_id,
                     attempt, status, "alert webhook delivery rejected by remote endpoint"
                 );
-                // Do NOT retry permanent 4xx client errors.
-                if (400..500).contains(&status) {
+                if !is_retryable_webhook_status(status) {
                     return false;
                 }
             }
@@ -642,7 +674,8 @@ const fn is_public_ipv4(ip: Ipv4Addr) -> bool {
     if a == 198 && (b == 18 || b == 19) {
         return false;
     }
-    if (a == 192 && b == 0 && c == 2)
+    if (a == 192 && b == 0 && (c == 0 || c == 2))
+        || (a == 192 && b == 88 && c == 99)
         || (a == 198 && b == 51 && c == 100)
         || (a == 203 && b == 0 && c == 113)
     {
@@ -659,9 +692,17 @@ const fn is_public_ipv6(ip: Ipv6Addr) -> bool {
     if (s0 & 0xE000) != 0x2000 {
         return false;
     }
-    // Reject Teredo (2001:0000::/32), Benchmarking (2001:0002::/48), ORCHID (2001:0010::/28),
-    // Documentation (2001:0db8::/32), and 6to4 (2002::/16).
-    if s0 == 0x2001 && (s1 == 0x0000 || s1 == 0x0002 || s1 == 0x0db8 || (s1 & 0xFFF0) == 0x0010) {
+    // Reject Teredo (2001:0000::/32), Benchmarking (2001:0002::/48), AMT (2001:0003::/32),
+    // ORCHID (2001:0010::/28), ORCHIDv2 (2001:0020::/28), Documentation (2001:0db8::/32),
+    // and 6to4 (2002::/16).
+    if s0 == 0x2001
+        && (s1 == 0x0000
+            || s1 == 0x0002
+            || s1 == 0x0003
+            || s1 == 0x0db8
+            || (s1 & 0xFFF0) == 0x0010
+            || (s1 & 0xFFF0) == 0x0020)
+    {
         return false;
     }
     if s0 == 0x2002 {
@@ -754,5 +795,116 @@ mod tests {
             b"what do ya want for nothing?",
             "sha256=0000000000000000000000000000000000000000000000000000000000000000"
         ));
+    }
+
+    #[test]
+    fn webhook_retry_status_classification_skips_3xx_and_permanent_4xx() {
+        assert!(!is_retryable_webhook_status(301));
+        assert!(!is_retryable_webhook_status(302));
+        assert!(!is_retryable_webhook_status(307));
+        assert!(!is_retryable_webhook_status(400));
+        assert!(!is_retryable_webhook_status(401));
+        assert!(!is_retryable_webhook_status(403));
+        assert!(!is_retryable_webhook_status(404));
+        assert!(!is_retryable_webhook_status(422));
+
+        assert!(is_retryable_webhook_status(408));
+        assert!(is_retryable_webhook_status(429));
+        assert!(is_retryable_webhook_status(500));
+        assert!(is_retryable_webhook_status(502));
+        assert!(is_retryable_webhook_status(503));
+        assert!(is_retryable_webhook_status(504));
+    }
+
+    #[test]
+    fn webhook_delivery_headers_preserve_stable_delivery_id_and_increment_attempt() {
+        let alert = TriggeredAlert {
+            alert_id: 42,
+            label: "tether".to_owned(),
+            asset: "USDT".to_owned(),
+            metric: AlertMetric::Median,
+            direction: AlertDirection::Above,
+            target_toman: 300_000,
+            observed_toman: 301_000,
+            fired_at_unix: 1_770_000_000,
+            webhook_url: Some("https://hooks.example.com/alert".to_owned()),
+        };
+        let dlv_id = webhook_delivery_id(&alert);
+        let ts = alert.fired_at_unix.to_string();
+        let payload = r#"{"alert_id":42}"#;
+
+        let h1 =
+            build_webhook_delivery_headers(&dlv_id, &ts, 1, payload, Some("secret_key_16_bytes"));
+        let h2 =
+            build_webhook_delivery_headers(&dlv_id, &ts, 2, payload, Some("secret_key_16_bytes"));
+        let h3 =
+            build_webhook_delivery_headers(&dlv_id, &ts, 3, payload, Some("secret_key_16_bytes"));
+
+        let get = |headers: &[(&str, String)], key: &str| -> String {
+            headers
+                .iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default()
+        };
+
+        assert_eq!(get(&h1, "X-UsdtApi-Delivery-Id"), "dlv_42_1770000000");
+        assert_eq!(
+            get(&h2, "X-UsdtApi-Delivery-Id"),
+            get(&h1, "X-UsdtApi-Delivery-Id")
+        );
+        assert_eq!(
+            get(&h3, "X-UsdtApi-Delivery-Id"),
+            get(&h1, "X-UsdtApi-Delivery-Id")
+        );
+
+        assert_eq!(get(&h1, "X-UsdtApi-Attempt"), "1");
+        assert_eq!(get(&h2, "X-UsdtApi-Attempt"), "2");
+        assert_eq!(get(&h3, "X-UsdtApi-Attempt"), "3");
+
+        assert_eq!(
+            get(&h1, "X-UsdtApi-Signature-256"),
+            get(&h2, "X-UsdtApi-Signature-256")
+        );
+    }
+
+    #[test]
+    fn iana_special_purpose_prefixes_are_blocked_by_anti_ssrf() {
+        // IETF protocol assignments 192.0.0.0/24
+        assert!(!is_globally_routable_ip(IpAddr::V4(Ipv4Addr::new(
+            192, 0, 0, 1
+        ))));
+        assert!(!is_globally_routable_ip(IpAddr::V4(Ipv4Addr::new(
+            192, 0, 0, 254
+        ))));
+        // 6to4 relay anycast 192.88.99.0/24
+        assert!(!is_globally_routable_ip(IpAddr::V4(Ipv4Addr::new(
+            192, 88, 99, 1
+        ))));
+        // ORCHIDv2 2001:20::/28
+        assert!(!is_globally_routable_ip(IpAddr::V6(Ipv6Addr::new(
+            0x2001, 0x0020, 0, 0, 0, 0, 0, 1
+        ))));
+        assert!(!is_globally_routable_ip(IpAddr::V6(Ipv6Addr::new(
+            0x2001, 0x002f, 0xffff, 0, 0, 0, 0, 1
+        ))));
+        // AMT 2001:3::/32
+        assert!(!is_globally_routable_ip(IpAddr::V6(Ipv6Addr::new(
+            0x2001, 0x0003, 0, 0, 0, 0, 0, 1
+        ))));
+
+        // Adjacent globally routable addresses remain allowed.
+        assert!(is_globally_routable_ip(IpAddr::V4(Ipv4Addr::new(
+            192, 0, 1, 1
+        ))));
+        assert!(is_globally_routable_ip(IpAddr::V4(Ipv4Addr::new(
+            192, 88, 98, 1
+        ))));
+        assert!(is_globally_routable_ip(IpAddr::V6(Ipv6Addr::new(
+            0x2001, 0x0030, 0, 0, 0, 0, 0, 1
+        ))));
+        assert!(is_globally_routable_ip(IpAddr::V6(Ipv6Addr::new(
+            0x2001, 0x0004, 0, 0, 0, 0, 0, 1
+        ))));
     }
 }

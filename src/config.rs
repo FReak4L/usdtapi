@@ -1,11 +1,12 @@
 //! Bootstrap environment configuration and hyper-flexible Runtime Configuration
 //! with compile-time hard `min..=max` security bounds.
 
-use std::collections::BTreeMap;
-#[cfg(feature = "server")]
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 #[cfg(feature = "server")]
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
@@ -48,6 +49,173 @@ impl SourceSchedule {
 /// Minimum required length (in bytes) for `USDTAPI_ADMIN_API_KEY` and `USDTAPI_METRICS_TOKEN`.
 pub const MIN_ADMIN_KEY_LEN: usize = 32;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IpNetInner {
+    V4 {
+        network: u32,
+        mask: u32,
+        prefix_len: u8,
+    },
+    V6 {
+        network: u128,
+        mask: u128,
+        prefix_len: u8,
+    },
+}
+
+/// Pure-std IP address or CIDR network prefix (e.g. `127.0.0.1`, `10.0.0.0/8`, `::1`, `2001:db8::/32`).
+///
+/// Matches exact hosts, CIDR subnets, and IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) cleanly
+/// with zero external dependencies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IpNet {
+    inner: IpNetInner,
+}
+
+impl IpNet {
+    /// Parse an exact IP literal (`127.0.0.1`, `::1`) or CIDR prefix (`10.0.0.0/8`, `2001:db8::/32`).
+    pub fn parse(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Some((addr_part, prefix_part)) = trimmed.split_once('/') {
+            if prefix_part.is_empty() || !prefix_part.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let prefix_len: u8 = prefix_part.parse().ok()?;
+            let ip: IpAddr = addr_part.parse().ok()?;
+            Self::new(ip, prefix_len)
+        } else {
+            let ip: IpAddr = trimmed.parse().ok()?;
+            Some(Self::from(ip))
+        }
+    }
+
+    /// Construct a normalized CIDR prefix from `ip` and `prefix_len`.
+    pub const fn new(ip: IpAddr, prefix_len: u8) -> Option<Self> {
+        match ip {
+            IpAddr::V4(v4) => {
+                if prefix_len > 32 {
+                    return None;
+                }
+                let mask = if prefix_len == 0 {
+                    0
+                } else {
+                    u32::MAX << (32 - prefix_len)
+                };
+                let network = u32::from_be_bytes(v4.octets()) & mask;
+                Some(Self {
+                    inner: IpNetInner::V4 {
+                        network,
+                        mask,
+                        prefix_len,
+                    },
+                })
+            }
+            IpAddr::V6(v6) => {
+                if prefix_len > 128 {
+                    return None;
+                }
+                let mask = if prefix_len == 0 {
+                    0
+                } else {
+                    u128::MAX << (128 - prefix_len)
+                };
+                let network = u128::from_be_bytes(v6.octets()) & mask;
+                Some(Self {
+                    inner: IpNetInner::V6 {
+                        network,
+                        mask,
+                        prefix_len,
+                    },
+                })
+            }
+        }
+    }
+
+    /// Return `true` if `ip` belongs to this network, handling IPv4-mapped IPv6 (`::ffff:a.b.c.d`).
+    pub const fn contains(&self, ip: IpAddr) -> bool {
+        match (self.inner, ip) {
+            (IpNetInner::V4 { network, mask, .. }, IpAddr::V4(v4)) => {
+                (u32::from_be_bytes(v4.octets()) & mask) == network
+            }
+            (IpNetInner::V4 { network, mask, .. }, IpAddr::V6(v6)) => {
+                if let Some(v4) = v6.to_ipv4_mapped() {
+                    (u32::from_be_bytes(v4.octets()) & mask) == network
+                } else {
+                    false
+                }
+            }
+            (IpNetInner::V6 { network, mask, .. }, IpAddr::V6(v6)) => {
+                (u128::from_be_bytes(v6.octets()) & mask) == network
+            }
+            (
+                IpNetInner::V6 {
+                    network,
+                    mask,
+                    prefix_len,
+                },
+                IpAddr::V4(v4),
+            ) => {
+                prefix_len >= 96
+                    && (u128::from_be_bytes(v4.to_ipv6_mapped().octets()) & mask) == network
+            }
+        }
+    }
+}
+
+impl From<IpAddr> for IpNet {
+    fn from(ip: IpAddr) -> Self {
+        match ip {
+            IpAddr::V4(v4) => Self {
+                inner: IpNetInner::V4 {
+                    network: u32::from_be_bytes(v4.octets()),
+                    mask: u32::MAX,
+                    prefix_len: 32,
+                },
+            },
+            IpAddr::V6(v6) => Self {
+                inner: IpNetInner::V6 {
+                    network: u128::from_be_bytes(v6.octets()),
+                    mask: u128::MAX,
+                    prefix_len: 128,
+                },
+            },
+        }
+    }
+}
+
+impl FromStr for IpNet {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s).ok_or_else(|| format!("invalid IP address or CIDR prefix '{s}'"))
+    }
+}
+
+impl fmt::Display for IpNet {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.inner {
+            IpNetInner::V4 {
+                network,
+                prefix_len,
+                ..
+            } => write!(f, "{}/{prefix_len}", Ipv4Addr::from(network)),
+            IpNetInner::V6 {
+                network,
+                prefix_len,
+                ..
+            } => write!(f, "{}/{prefix_len}", Ipv6Addr::from(network)),
+        }
+    }
+}
+
+/// Return `true` if `ip` matches any configured trusted reverse-proxy host or CIDR prefix.
+pub fn is_trusted_proxy(ip: IpAddr, trusted: &[IpNet]) -> bool {
+    trusted.iter().any(|net| net.contains(ip))
+}
+
 /// Resolve the HTTP listen socket address from optional `USDTAPI_BIND_ADDR` and `PaaS` `PORT` values.
 ///
 /// Precedence:
@@ -88,7 +256,7 @@ pub struct EnvConfig {
     pub metrics_token: Option<String>,
     pub webhook_secret: Option<String>,
     pub upstream_proxy_url: Option<String>,
-    pub trusted_proxies: Vec<IpAddr>,
+    pub trusted_proxies: Vec<IpNet>,
     pub log_format: String,
     pub cors_origins: String,
 }
@@ -196,10 +364,10 @@ impl EnvConfig {
             Ok(raw) => {
                 let mut out = Vec::new();
                 for part in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                    let ip: IpAddr = part.parse().map_err(|e| {
-                        format!("invalid IP in USDTAPI_TRUSTED_PROXIES '{part}': {e}")
+                    let net = IpNet::parse(part).ok_or_else(|| {
+                        format!("invalid IP or CIDR in USDTAPI_TRUSTED_PROXIES '{part}'")
                     })?;
-                    out.push(ip);
+                    out.push(net);
                 }
                 out
             }
@@ -652,6 +820,7 @@ impl RuntimeConfig {
                 reason: "at most 50 custom TGJU assets allowed".to_owned(),
             });
         }
+        let mut seen_tgju_symbols = BTreeSet::new();
         for (idx, item) in self.assets.custom_tgju.iter().enumerate() {
             let key = item.key.trim();
             if !(2..=40).contains(&key.len())
@@ -662,6 +831,33 @@ impl RuntimeConfig {
                 errs.push(ValidationViolation {
                     field: format!("assets.custom_tgju[{idx}].key"),
                     reason: "must match ^[a-z0-9_-]{2,40}$".to_owned(),
+                });
+            }
+            let sym = item.symbol.trim();
+            let sym_bytes = sym.as_bytes();
+            let sym_valid = (2..=16).contains(&sym_bytes.len())
+                && sym_bytes
+                    .first()
+                    .is_some_and(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+                && sym_bytes
+                    .iter()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_');
+            if !sym_valid {
+                errs.push(ValidationViolation {
+                    field: format!("assets.custom_tgju[{idx}].symbol"),
+                    reason: "must match ^[A-Z0-9][A-Z0-9_]{1,15}$".to_owned(),
+                });
+            } else if matches!(sym, "USDT" | "IRT" | "IRR") {
+                errs.push(ValidationViolation {
+                    field: format!("assets.custom_tgju[{idx}].symbol"),
+                    reason: format!(
+                        "reserved symbol '{sym}' cannot be used as a custom TGJU asset"
+                    ),
+                });
+            } else if !seen_tgju_symbols.insert(sym.to_owned()) {
+                errs.push(ValidationViolation {
+                    field: format!("assets.custom_tgju[{idx}].symbol"),
+                    reason: format!("duplicate custom TGJU symbol '{sym}'"),
                 });
             }
             if !matches!(item.unit_divisor, 0 | 10 | 100 | 1000) {
@@ -1037,5 +1233,96 @@ mod tests {
             Ok(SocketAddr::from(([127, 0, 0, 1], 8080)))
         );
         assert!(resolve_bind_addr(Some("not-an-addr"), Some("9090")).is_err());
+    }
+
+    #[test]
+    fn ipnet_parses_exact_and_cidr_ipv4_ipv6_and_ipv4_mapped_v6() {
+        let v4_exact = IpNet::parse("127.0.0.1")
+            .unwrap_or_else(|| IpNet::from(IpAddr::V4(Ipv4Addr::UNSPECIFIED)));
+        assert!(v4_exact.contains(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+        assert!(!v4_exact.contains(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2))));
+        // IPv4-mapped IPv6 ::ffff:127.0.0.1 matches 127.0.0.1/32
+        assert!(v4_exact.contains(IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped())));
+
+        let v4_cidr = IpNet::parse("10.0.0.1/8").unwrap_or(v4_exact);
+        assert!(v4_cidr.contains(IpAddr::V4(Ipv4Addr::new(10, 255, 1, 2))));
+        assert!(v4_cidr.contains(IpAddr::V6(Ipv4Addr::new(10, 42, 0, 1).to_ipv6_mapped())));
+        assert!(!v4_cidr.contains(IpAddr::V4(Ipv4Addr::new(11, 0, 0, 1))));
+
+        let v6_cidr = IpNet::parse("2001:db8::/32").unwrap_or(v4_exact);
+        assert!(v6_cidr.contains(IpAddr::V6(Ipv6Addr::new(
+            0x2001, 0x0db8, 0xabcd, 0, 0, 0, 0, 1
+        ))));
+        assert!(!v6_cidr.contains(IpAddr::V6(Ipv6Addr::new(0x2001, 0x0db9, 0, 0, 0, 0, 0, 1))));
+
+        let v6_any = IpNet::parse("::/0").unwrap_or(v4_exact);
+        assert!(v6_any.contains(IpAddr::V6(Ipv6Addr::LOCALHOST)));
+        // ::/0 must NOT accidentally match plain IPv4 addresses.
+        assert!(!v6_any.contains(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))));
+
+        let v6_mapped_cidr = IpNet::parse("::ffff:10.0.0.0/104").unwrap_or(v4_exact);
+        assert!(v6_mapped_cidr.contains(IpAddr::V4(Ipv4Addr::new(10, 5, 6, 7))));
+        assert!(!v6_mapped_cidr.contains(IpAddr::V4(Ipv4Addr::new(11, 5, 6, 7))));
+
+        // Invalid prefix lengths & malformed strings rejected.
+        assert!(IpNet::parse("").is_none());
+        assert!(IpNet::parse("10.0.0.0/33").is_none());
+        assert!(IpNet::parse("2001:db8::/129").is_none());
+        assert!(IpNet::parse("10.0.0.0/-1").is_none());
+        assert!(IpNet::parse("10.0.0.0/+8").is_none());
+        assert!(IpNet::parse("not-an-ip/8").is_none());
+    }
+
+    #[test]
+    fn custom_tgju_symbol_validation_enforces_format_reserved_and_uniqueness() {
+        let make = |key: &str, symbol: &str| CustomTgjuAsset {
+            key: key.to_owned(),
+            symbol: symbol.to_owned(),
+            name_en: "Custom Gold".to_owned(),
+            name_fa: String::new(),
+            category: "gold".to_owned(),
+            unit_divisor: 10,
+        };
+
+        // Valid symbol with digits & underscore -> accepted
+        let mut ok_cfg = RuntimeConfig::default();
+        ok_cfg.assets.custom_tgju = vec![make("gold_custom_1", "GOLD_CUSTOM1")];
+        assert!(ok_cfg.validate().is_ok());
+
+        // Invalid formats: too short, leading underscore, hyphen/special chars, > 16 chars
+        for bad_sym in [
+            "",
+            "A",
+            "_GOLD",
+            "GOLD-1",
+            "GOLD!",
+            "gold_lower",
+            "ABCDEFGHIJKLMNOPQ",
+        ] {
+            let mut cfg = RuntimeConfig::default();
+            cfg.assets.custom_tgju = vec![make("valid_key", bad_sym)];
+            assert!(
+                cfg.validate().is_err(),
+                "expected invalid custom_tgju symbol '{bad_sym}' to be rejected"
+            );
+        }
+
+        // Reserved symbols -> rejected
+        for reserved in ["USDT", "IRT", "IRR"] {
+            let mut cfg = RuntimeConfig::default();
+            cfg.assets.custom_tgju = vec![make("valid_key", reserved)];
+            assert!(
+                cfg.validate().is_err(),
+                "expected reserved custom_tgju symbol '{reserved}' to be rejected"
+            );
+        }
+
+        // Duplicate symbols -> rejected
+        let mut dup_cfg = RuntimeConfig::default();
+        dup_cfg.assets.custom_tgju = vec![
+            make("custom_key_1", "MY_GOLD"),
+            make("custom_key_2", "MY_GOLD"),
+        ];
+        assert!(dup_cfg.validate().is_err());
     }
 }

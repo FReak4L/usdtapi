@@ -39,4 +39,6 @@ pub struct AppState {
     pub poller_settings_tx: watch::Sender<Arc<PollerSettings>>,
     pub rate_limiter: Arc<RateLimiter>,
     pub metrics: Arc<MetricsRegistry>,
+    /// Shared SSRF-hardened `reqwest::Client` reused across alert deliveries and `/alerts/{id}/test`.
+    pub webhook_client: reqwest::Client,
 }

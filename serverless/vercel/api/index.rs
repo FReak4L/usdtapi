@@ -20,11 +20,12 @@ use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 use vercel_runtime::axum::VercelLayer;
 
+use usdtapi::alerts::build_webhook_client;
 use usdtapi::api::AppState;
 use usdtapi::api::metrics::MetricsRegistry;
 use usdtapi::api::ratelimit::RateLimiter;
 use usdtapi::api::router::build_router;
-use usdtapi::config::EnvConfig;
+use usdtapi::config::{EnvConfig, IpNet, is_trusted_proxy};
 use usdtapi::domain::MarketSnapshot;
 use usdtapi::jalali::now_unix_secs;
 use usdtapi::poller::{MarketPoller, MarketStreamEvent};
@@ -105,8 +106,8 @@ fn load_vercel_env_config() -> Result<EnvConfig, String> {
         IpAddr::V4(Ipv4Addr::LOCALHOST),
         IpAddr::V6(Ipv6Addr::LOCALHOST),
     ] {
-        if !cfg.trusted_proxies.contains(&loopback) {
-            cfg.trusted_proxies.push(loopback);
+        if !is_trusted_proxy(loopback, &cfg.trusted_proxies) {
+            cfg.trusted_proxies.push(IpNet::from(loopback));
         }
     }
 
@@ -120,6 +121,7 @@ async fn bootstrap_state(env_cfg: EnvConfig) -> Result<(AppState, watch::Sender<
         .await
         .map_err(|e| format!("failed to load runtime config: {e}"))?;
     let client = build_http_client(env_cfg.upstream_proxy_url.as_deref())?;
+    let webhook_client = build_webhook_client()?;
 
     let (snapshot_tx, snapshot_rx) =
         watch::channel(Arc::new(MarketSnapshot::empty(now_unix_secs())));
@@ -149,6 +151,7 @@ async fn bootstrap_state(env_cfg: EnvConfig) -> Result<(AppState, watch::Sender<
         poller_settings_tx,
         rate_limiter: Arc::new(RateLimiter::new()),
         metrics: Arc::new(MetricsRegistry::new()),
+        webhook_client,
     };
 
     Ok((state, shutdown_tx))
@@ -207,15 +210,17 @@ fn snapshot_needs_refresh(snap: &MarketSnapshot, now_unix: i64, refresh_sec: u64
             >= i64::try_from(refresh_sec).unwrap_or(MAX_REFRESH_SEC as i64)
 }
 
-fn extract_vercel_client_ip(headers: &HeaderMap, trusted_proxies: &[IpAddr]) -> IpAddr {
+fn extract_vercel_client_ip(headers: &HeaderMap, trusted_proxies: &[IpNet]) -> IpAddr {
     if let Some(ip) = parse_forwarded_header(headers, "x-vercel-forwarded-for", trusted_proxies) {
         return ip;
     }
     if let Some(ip) = headers
-        .get("x-real-ip")
+        .get_all("x-real-ip")
+        .iter()
+        .next_back()
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.trim().parse::<IpAddr>().ok())
-        .filter(|ip| !trusted_proxies.contains(ip))
+        .filter(|ip| !is_trusted_proxy(*ip, trusted_proxies))
     {
         return ip;
     }
@@ -228,13 +233,20 @@ fn extract_vercel_client_ip(headers: &HeaderMap, trusted_proxies: &[IpAddr]) -> 
 fn parse_forwarded_header(
     headers: &HeaderMap,
     name: &str,
-    trusted_proxies: &[IpAddr],
+    trusted_proxies: &[IpNet],
 ) -> Option<IpAddr> {
-    let raw = headers.get(name)?.to_str().ok()?;
-    raw.rsplit(',')
-        .map(str::trim)
-        .filter_map(|candidate| candidate.parse::<IpAddr>().ok())
-        .find(|ip| !trusted_proxies.contains(ip))
+    let vals: Vec<_> = headers.get_all(name).iter().collect();
+    for val in vals.into_iter().rev() {
+        for token in val.as_bytes().split(|&b| b == b',').rev() {
+            if let Ok(candidate) = std::str::from_utf8(token)
+                && let Ok(ip) = candidate.trim().parse::<IpAddr>()
+                && !is_trusted_proxy(ip, trusted_proxies)
+            {
+                return Some(ip);
+            }
+        }
+    }
+    None
 }
 
 fn init_tracing(format: &str) {
@@ -332,8 +344,8 @@ mod tests {
             webhook_secret: None,
             upstream_proxy_url: None,
             trusted_proxies: vec![
-                IpAddr::V4(Ipv4Addr::LOCALHOST),
-                IpAddr::V6(Ipv6Addr::LOCALHOST),
+                IpNet::from(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+                IpNet::from(IpAddr::V6(Ipv6Addr::LOCALHOST)),
             ],
             log_format: "json".to_owned(),
             cors_origins: "*".to_owned(),
@@ -352,6 +364,7 @@ mod tests {
             poller_settings_tx,
             rate_limiter: Arc::new(RateLimiter::new()),
             metrics: Arc::new(MetricsRegistry::new()),
+            webhook_client: build_webhook_client()?,
         };
 
         Ok((state, shutdown_tx))

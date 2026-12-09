@@ -42,7 +42,7 @@ Internal stack traces, SQLite error strings, and secret tokens are **never** exp
 
 ---
 
-## Complete Error Code Matrix (`14` Codes)
+## Complete Error Code Matrix (`18` Codes)
 
 | HTTP | `error_code` | Retryable | Exact Trigger Cause | Client Remediation |
 |---:|---|:---:|---|---|
@@ -51,8 +51,12 @@ Internal stack traces, SQLite error strings, and secret tokens are **never** exp
 | `401` | [`AUTH_MISSING_OR_INVALID`](#auth-missing-or-invalid) | No | Missing or mismatched `Authorization: Bearer <token>` on admin, alert, or token-protected `/metrics` endpoints | Send valid Bearer token |
 | `403` | [`ADMIN_API_DISABLED`](#admin-api-disabled) | No | Fail-closed security guard: `USDTAPI_ADMIN_API_KEY` is unset or `< 32` bytes on the server | Configure a `>= 32`-byte `USDTAPI_ADMIN_API_KEY` in server ENV |
 | `404` | [`RESOURCE_NOT_FOUND`](#resource-not-found) | No | Unknown route, unknown built-in `source_id`, missing `alert_id`, or no previous config version for rollback | Verify resource ID or check `/openapi.json` |
+| `405` | [`METHOD_NOT_ALLOWED`](#method-not-allowed) | No | HTTP verb is not registered for the matched path (RFC 9110 `Allow` header preserved) | Use one of the HTTP methods listed in the `Allow` response header |
+| `408` | [`REQUEST_TIMEOUT`](#request-timeout) | **Yes** | Request exceeded the global `30s` server execution deadline | Retry the request with backoff |
 | `409` | [`POLL_IN_PROGRESS`](#poll-in-progress) | **Yes** | Concurrent `POST /api/v1/admin/poll` while a poll is already running or within `manual_poll_cooldown_sec` | Wait `Retry-After` seconds before retrying |
 | `413` | [`PAYLOAD_TOO_LARGE`](#payload-too-large) | No | Request JSON body exceeds the `16 KiB` security cap | Shrink request payload below `16,384` bytes |
+| `415` | [`UNSUPPORTED_MEDIA_TYPE`](#unsupported-media-type) | No | JSON endpoint called without `Content-Type: application/json` | Set `Content-Type: application/json` header |
+| `422` | [`MALFORMED_JSON`](#malformed-json) | No | Request JSON body has syntax errors or fails schema deserialization | Fix JSON syntax and field types per `/openapi.json` |
 | `422` | [`CONFIG_OUT_OF_BOUNDS`](#config-out-of-bounds) | No | `PATCH /api/v1/admin/config` or `/sources/{id}` violates hard compile-time `min..=max` bounds or submits an unknown source ID | Inspect `invalid_params` and adjust within [docs/CONFIGURATION.md](./CONFIGURATION.md) bounds |
 | `422` | [`WEBHOOK_URL_BLOCKED`](#webhook-url-blocked) | No | Alert `webhook_url` violates anti-SSRF policy (non-HTTPS, credentials, localhost/internal host, private/loopback/CGNAT/IMDS/ULA/mapped-IPv6 IP) | Supply a globally routable `https://` endpoint |
 | `429` | [`RATE_LIMIT_EXCEEDED`](#rate-limit-exceeded) | **Yes** | Client exhausted its `O(1)` token bucket (`rate_limit_rpm` / `rate_limit_burst`) | Honor `Retry-After` and IETF `RateLimit` headers |
@@ -80,11 +84,23 @@ Returned (`403`) by design (fail-closed) whenever `USDTAPI_ADMIN_API_KEY` is mis
 ### `resource-not-found`
 Returned (`404`) for unmounted paths, unknown built-in source IDs on `PATCH /api/v1/admin/sources/{id}`, non-existent `alert_id`, or `POST /api/v1/admin/config/rollback` when fewer than 2 persisted versions exist.
 
+### `method-not-allowed`
+Returned (`405`) with the RFC 9110 §15.5.6 `Allow` header preserved when a client sends an unsupported HTTP method to an existing route (e.g. `POST /api/v1/usdt`).
+
+### `request-timeout`
+Returned (`408`, retryable) when a request exceeds the global `30s` timeout layer.
+
 ### `poll-in-progress`
 Returned (`409` + `Retry-After`) by `POST /api/v1/admin/poll` to enforce singleflight execution and prevent admin-triggered cache stampedes.
 
 ### `payload-too-large`
 Returned (`413`) when any request body exceeds `16 KiB` (`16,384` bytes), neutralizing JSON memory-exhaustion payloads.
+
+### `unsupported-media-type`
+Returned (`415`) when a JSON endpoint receives a request without `Content-Type: application/json`.
+
+### `malformed-json`
+Returned (`422`) when a JSON request body contains syntax errors or fails typed schema deserialization.
 
 ### `config-out-of-bounds`
 Returned (`422`) with exact `invalid_params` entries whenever a runtime config patch attempts to violate compile-time safety bounds (such as `poll_interval_sec < 15`, `mad_multiplier < 1.5`, `blocklist.len() > 200`, or injecting an unlisted source key).
