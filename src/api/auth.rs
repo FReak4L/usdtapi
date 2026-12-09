@@ -1,0 +1,153 @@
+//! Fail-closed constant-time Bearer token verification using `subtle::ConstantTimeEq`.
+
+use axum::http::{HeaderMap, header};
+use subtle::ConstantTimeEq;
+
+use crate::api::error::{ApiError, ErrorCode};
+use crate::config::MIN_ADMIN_KEY_LEN;
+
+/// Fixed-length 32-byte non-cryptographic mixing digest used purely so inputs of
+/// differing lengths are compared in constant time via `subtle::ConstantTimeEq`
+/// alongside exact length-padded byte comparison.
+fn digest_256(bytes: &[u8]) -> [u8; 32] {
+    let mut state = [
+        0x6A09_E667_F3BC_C908u64,
+        0xBB67_AE85_84CA_A73Bu64,
+        0x3C6E_F372_FE94_F82Bu64,
+        0xA54F_F53A_5F1D_36F1u64,
+    ];
+    for (i, &b) in bytes.iter().enumerate() {
+        let lane = i % 4;
+        state[lane] = state[lane]
+            .wrapping_mul(0x0100_0000_01B3)
+            .wrapping_add(u64::from(b))
+            ^ ((i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        state[lane] = state[lane].rotate_left(17) ^ state[(lane + 1) % 4];
+    }
+    let len_mix = (bytes.len() as u64).wrapping_mul(0x517C_C1B7_2722_0A95);
+    for s in &mut state {
+        *s ^= len_mix;
+        *s = s.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        *s ^= *s >> 31;
+    }
+
+    let mut out = [0u8; 32];
+    for (idx, word) in state.iter().enumerate() {
+        out[idx * 8..(idx + 1) * 8].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+/// Constant-time equality between `provided` and `expected` secrets.
+pub fn constant_time_secret_eq(provided: &[u8], expected: &[u8]) -> bool {
+    let d1 = digest_256(provided);
+    let d2 = digest_256(expected);
+    let digest_ok = bool::from(d1.ct_eq(&d2));
+    if !digest_ok || provided.len() != expected.len() {
+        return false;
+    }
+    bool::from(provided.ct_eq(expected))
+}
+
+/// Extract `Authorization: Bearer <token>` and verify against the configured secret.
+///
+/// Fail-closed: if `expected_key` is `None` or shorter than `MIN_ADMIN_KEY_LEN` (32 bytes),
+/// returns `403 ADMIN_API_DISABLED`.
+pub fn require_admin_bearer(
+    headers: &HeaderMap,
+    expected_key: Option<&str>,
+    instance: &str,
+    trace_id: &str,
+) -> Result<String, ApiError> {
+    let Some(expected) = expected_key.filter(|k| k.len() >= MIN_ADMIN_KEY_LEN) else {
+        return Err(ApiError::new(
+            ErrorCode::AdminApiDisabled,
+            "Admin API is disabled because USDTAPI_ADMIN_API_KEY is unset or shorter than 32 bytes.",
+            instance,
+            trace_id,
+        ));
+    };
+
+    let provided = extract_bearer(headers).ok_or_else(|| {
+        ApiError::new(
+            ErrorCode::AuthMissingOrInvalid,
+            "Missing Authorization: Bearer <token> header.",
+            instance,
+            trace_id,
+        )
+    })?;
+
+    if !constant_time_secret_eq(provided.as_bytes(), expected.as_bytes()) {
+        return Err(ApiError::new(
+            ErrorCode::AuthMissingOrInvalid,
+            "Invalid admin Bearer token.",
+            instance,
+            trace_id,
+        ));
+    }
+
+    // Return short non-reversible fingerprint for config audit logs (never logs the raw key!)
+    let d = digest_256(provided.as_bytes());
+    Ok(format!(
+        "key:{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        d[0], d[1], d[2], d[3], d[4], d[5]
+    ))
+}
+
+/// Optional Bearer check for `/metrics` when `USDTAPI_METRICS_TOKEN` is set.
+pub fn require_optional_bearer(
+    headers: &HeaderMap,
+    expected_token: Option<&str>,
+    instance: &str,
+    trace_id: &str,
+) -> Result<(), ApiError> {
+    let Some(expected) = expected_token.filter(|s| !s.is_empty()) else {
+        return Ok(());
+    };
+    let provided = extract_bearer(headers).ok_or_else(|| {
+        ApiError::new(
+            ErrorCode::AuthMissingOrInvalid,
+            "Missing Authorization: Bearer <metrics-token> header.",
+            instance,
+            trace_id,
+        )
+    })?;
+    if !constant_time_secret_eq(provided.as_bytes(), expected.as_bytes()) {
+        return Err(ApiError::new(
+            ErrorCode::AuthMissingOrInvalid,
+            "Invalid metrics Bearer token.",
+            instance,
+            trace_id,
+        ));
+    }
+    Ok(())
+}
+
+fn extract_bearer(headers: &HeaderMap) -> Option<&str> {
+    let val = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
+    let token = val
+        .strip_prefix("Bearer ")
+        .or_else(|| val.strip_prefix("bearer "))?;
+    let trimmed = token.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn constant_time_eq_accepts_exact_and_rejects_mismatches() {
+        let secret = b"0123456789abcdef0123456789abcdef";
+        assert!(constant_time_secret_eq(secret, secret));
+        assert!(!constant_time_secret_eq(b"short", secret));
+        assert!(!constant_time_secret_eq(
+            b"0123456789abcdef0123456789abcde0",
+            secret
+        ));
+    }
+}
