@@ -8,7 +8,10 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 
-use crate::alerts::{CreateAlertRequest, validate_webhook_url};
+use crate::alerts::{
+    CreateAlertRequest, TriggeredAlert, build_webhook_client, deliver_webhook_with_retry,
+    snapshot_asset_prices, validate_webhook_url,
+};
 use crate::api::AppState;
 use crate::api::auth::{AdminActor, require_optional_bearer};
 use crate::api::error::{ApiError, ApiJson, ApiPath, ApiQuery, ErrorCode};
@@ -1021,9 +1024,52 @@ pub async fn create_alert(
     State(state): State<AppState>,
     req_headers: HeaderMap,
     Extension(_actor): Extension<AdminActor>,
-    ApiJson(req): ApiJson<CreateAlertRequest>,
+    ApiJson(mut req): ApiJson<CreateAlertRequest>,
 ) -> Result<Response, ApiError> {
     let trace_id = request_trace_id(&req_headers);
+
+    let cfg = state.config_rx.borrow().clone();
+    let raw_asset = req.asset.trim();
+    let canonical_asset = if raw_asset.is_empty() {
+        "USDT".to_owned()
+    } else if let Some(canon) = crate::catalog::resolve_builtin_symbol(raw_asset) {
+        if matches!(canon, "IRT" | "IRR") {
+            return Err(ApiError::new(
+                ErrorCode::UnsupportedAsset,
+                format!(
+                    "'{canon}' is a quote currency unit and cannot be monitored as a price alert target."
+                ),
+                "/api/v1/alerts",
+                trace_id,
+            ));
+        }
+        canon.to_owned()
+    } else {
+        let up = raw_asset.to_ascii_uppercase();
+        let is_custom = cfg
+            .assets
+            .custom_crypto
+            .iter()
+            .any(|c| c.symbol.eq_ignore_ascii_case(&up))
+            || cfg
+                .assets
+                .custom_tgju
+                .iter()
+                .any(|t| t.symbol.eq_ignore_ascii_case(&up));
+        if is_custom {
+            up
+        } else {
+            return Err(ApiError::new(
+                ErrorCode::UnsupportedAsset,
+                format!(
+                    "Unsupported alert asset '{raw_asset}'. Use a built-in symbol (e.g. USDT, BTC, GERAM18, USD) or configured custom asset."
+                ),
+                "/api/v1/alerts",
+                trace_id,
+            ));
+        }
+    };
+    req.asset = canonical_asset;
 
     if req.target_toman <= 0 {
         return Err(ApiError::new(
@@ -1111,6 +1157,91 @@ pub async fn delete_alert(
         ));
     }
     Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+/// `POST /api/v1/alerts/{id}/test` — Trigger a non-mutating synthetic test webhook delivery
+/// (signed with HMAC-SHA256 when `USDTAPI_WEBHOOK_SECRET` is configured).
+pub async fn test_alert(
+    State(state): State<AppState>,
+    req_headers: HeaderMap,
+    Extension(_actor): Extension<AdminActor>,
+    ApiPath(id): ApiPath<i64>,
+) -> Result<Response, ApiError> {
+    let trace_id = request_trace_id(&req_headers);
+    let instance = format!("/api/v1/alerts/{id}/test");
+
+    let Some(rule) = state.store.get_alert(id).await.map_err(|_| {
+        ApiError::new(
+            ErrorCode::InternalError,
+            "Failed to load alert rule.",
+            &instance,
+            trace_id.clone(),
+        )
+    })?
+    else {
+        return Err(ApiError::new(
+            ErrorCode::ResourceNotFound,
+            format!("Alert {id} not found."),
+            instance,
+            trace_id,
+        ));
+    };
+
+    let snap = state.snapshot_rx.borrow().clone();
+    let observed_toman = if rule.asset.eq_ignore_ascii_case("USDT") {
+        snap.usdt
+            .as_ref()
+            .and_then(|u| rule.metric.extract(&u.stats))
+            .unwrap_or(rule.target_toman)
+    } else {
+        snapshot_asset_prices(&snap)
+            .get(&rule.asset.to_ascii_uppercase())
+            .copied()
+            .unwrap_or(rule.target_toman)
+    };
+
+    let now = now_unix_secs();
+    let synthetic = TriggeredAlert {
+        alert_id: rule.id,
+        label: rule.label.clone(),
+        asset: rule.asset.clone(),
+        metric: rule.metric,
+        direction: rule.direction,
+        target_toman: rule.target_toman,
+        observed_toman,
+        fired_at_unix: now,
+        webhook_url: rule.webhook_url.clone(),
+    };
+
+    let has_webhook = rule.webhook_url.is_some();
+    let secret = state.env.webhook_secret.as_deref();
+    let signed = secret.is_some_and(|s| !s.is_empty());
+
+    let delivered = if has_webhook {
+        let wc = build_webhook_client().map_err(|_| {
+            ApiError::new(
+                ErrorCode::InternalError,
+                "Failed to initialize SSRF-hardened webhook client.",
+                &instance,
+                trace_id.clone(),
+            )
+        })?;
+        deliver_webhook_with_retry(&wc, &synthetic, secret, "usdtapi.alert.test", 1).await
+    } else {
+        false
+    };
+
+    Ok(Json(serde_json::json!({
+        "alert_id": rule.id,
+        "asset": rule.asset,
+        "event": "usdtapi.alert.test",
+        "has_webhook": has_webhook,
+        "delivered": delivered,
+        "signed": signed,
+        "observed_toman": observed_toman,
+        "fired_at_unix": now,
+    }))
+    .into_response())
 }
 
 // ---------------------------------------------------------------------------

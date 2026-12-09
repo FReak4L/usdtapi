@@ -17,7 +17,7 @@ use tokio::sync::{Mutex, Semaphore, broadcast, watch};
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
-use usdtapi::alerts::{build_webhook_client, deliver_webhook};
+use usdtapi::alerts::{build_webhook_client, deliver_webhook_with_retry, snapshot_asset_prices};
 use usdtapi::api::AppState;
 use usdtapi::api::metrics::MetricsRegistry;
 use usdtapi::api::ratelimit::RateLimiter;
@@ -85,6 +85,7 @@ async fn run() -> Result<(), String> {
         config_rx.clone(),
         metrics.clone(),
         webhook_client,
+        env_cfg.webhook_secret.clone(),
         shutdown_rx.clone(),
     ));
 
@@ -127,10 +128,12 @@ async fn run_maintenance_loop(
     config_rx: watch::Receiver<Arc<usdtapi::config::RuntimeConfig>>,
     metrics: Arc<MetricsRegistry>,
     webhook_client: Client,
+    webhook_secret: Option<String>,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let mut last_sample_unix: i64 = 0;
     let webhook_sem = Arc::new(Semaphore::new(8));
+    let webhook_secret = webhook_secret.map(Arc::<str>::from);
     let mut hourly = tokio::time::interval(Duration::from_secs(3600));
     hourly.tick().await;
 
@@ -141,25 +144,33 @@ async fn run_maintenance_loop(
                     break;
                 }
                 let snap = snapshot_rx.borrow().clone();
-                if let Some(ref usdt) = snap.usdt
-                    && usdt.stats.quorum_ok
-                {
-                    let now = now_unix_secs();
+                let now = now_unix_secs();
+
+                let usdt_stats = snap.usdt.as_ref().filter(|u| u.stats.quorum_ok).map(|u| &u.stats);
+                if let Some(stats) = usdt_stats {
                     let interval_sec = (config_rx.borrow().storage.snapshot_interval_min as i64) * 60;
                     if now.saturating_sub(last_sample_unix) >= interval_sec {
-                        if let Err(err) = store.record_sample(now, usdt.stats.clone()).await {
+                        if let Err(err) = store.record_sample(now, stats.clone()).await {
                             error!(error = %err, "failed to persist intraday sample");
                         } else {
                             last_sample_unix = now;
                         }
                     }
+                }
 
-                    match store.evaluate_alerts(usdt.stats.clone(), now).await {
+                // In-memory watermark pre-filter: skip SQLite alert transaction on idle ticks.
+                let asset_prices = snapshot_asset_prices(&snap);
+                if store.any_watermark_crossed(usdt_stats, &asset_prices, now) {
+                    match store
+                        .evaluate_snapshot_alerts(usdt_stats.cloned(), asset_prices, now)
+                        .await
+                    {
                         Ok(fired) if !fired.is_empty() => {
                             metrics.alerts_fired_total.fetch_add(fired.len() as u64, Ordering::Relaxed);
                             for alert in fired {
                                 info!(
                                     alert_id = alert.alert_id,
+                                    asset = %alert.asset,
                                     metric = alert.metric.as_str(),
                                     observed = alert.observed_toman,
                                     has_webhook = alert.webhook_url.is_some(),
@@ -171,11 +182,20 @@ async fn run_maintenance_loop(
                                     let wc = webhook_client.clone();
                                     let m = metrics.clone();
                                     let sem = webhook_sem.clone();
+                                    let sec = webhook_secret.clone();
                                     tokio::spawn(async move {
                                         let Ok(_permit) = sem.acquire_owned().await else {
                                             return;
                                         };
-                                        if deliver_webhook(&wc, &alert).await {
+                                        if deliver_webhook_with_retry(
+                                            &wc,
+                                            &alert,
+                                            sec.as_deref(),
+                                            "usdtapi.alert.triggered",
+                                            3,
+                                        )
+                                        .await
+                                        {
                                             m.webhooks_delivered_total.fetch_add(1, Ordering::Relaxed);
                                         } else {
                                             m.webhooks_failed_total.fetch_add(1, Ordering::Relaxed);

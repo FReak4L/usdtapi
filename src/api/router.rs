@@ -53,6 +53,7 @@ pub const REGISTERED_API_PATHS: &[&str] = &[
     "/api/v1/stream",
     "/api/v1/alerts",
     "/api/v1/alerts/{id}",
+    "/api/v1/alerts/{id}/test",
     "/api/v1/admin/config",
     "/api/v1/admin/config/reset",
     "/api/v1/admin/config/rollback",
@@ -94,6 +95,7 @@ pub fn build_router(state: AppState) -> Router {
             get(handlers::list_alerts).post(handlers::create_alert),
         )
         .route("/api/v1/alerts/{id}", delete(handlers::delete_alert))
+        .route("/api/v1/alerts/{id}/test", post(handlers::test_alert))
         .route(
             "/api/v1/admin/config",
             get(handlers::admin_get_config).patch(handlers::admin_patch_config),
