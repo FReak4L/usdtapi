@@ -1,0 +1,17 @@
+target/
+.git/
+docs/assets/
+serverless/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+.env
+.env.*
+.ruff_cache/
+.vercel/
+.aws-sam/
+.wrangler/
+.DS_Store
+*.log

@@ -14,9 +14,10 @@ spec:
       annotations:
         # Gen2 supports full Linux syscall compatibility and fast tmpfs `/tmp` SQLite WAL
         run.googleapis.com/execution-environment: gen2
-        # Scale-to-zero free-tier friendly; cap at 1 instance for coherent in-memory rate limits
+        # Scale-to-zero when idle (minScale: 0); cap at 1 instance for coherent in-memory rate limits
         autoscaling.knative.dev/minScale: "0"
         autoscaling.knative.dev/maxScale: "1"
+        # Instance-based billing while warm so background polling stays alive between requests; still scales to zero when idle
         run.googleapis.com/cpu-throttling: "false"
     spec:
       containerConcurrency: 80
@@ -38,6 +39,8 @@ spec:
               value: /tmp/usdtapi.db
             - name: USDTAPI_LOG_FORMAT
               value: json
+            - name: USDTAPI_TRUSTED_PROXIES
+              value: "169.254.0.0/16,10.0.0.0/8,127.0.0.1/32,::1/128"
             - name: RUST_LOG
               value: usdtapi=info,tower_http=info
             # Optional Secret Manager bindings (never hardcode secrets in YAML):
