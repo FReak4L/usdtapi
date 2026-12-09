@@ -12,7 +12,7 @@ use serde::Deserialize;
 use crate::domain::{
     RawExchangeQuote, SourceId, SourceTier, parse_rial_str_to_toman, parse_whole_int_str,
 };
-use crate::sources::SourceError;
+use crate::sources::{MAX_UPSTREAM_JSON_BYTES, SourceError, read_bounded_text};
 
 const NOBITEX_URL: &str = "https://apiv2.nobitex.ir/market/stats?srcCurrency=usdt&dstCurrency=rls";
 const WALLEX_URL: &str = "https://api.wallex.ir/v1/markets";
@@ -112,7 +112,11 @@ pub fn parse_nobitex_json(body: &str, now_unix: i64) -> Result<Vec<RawExchangeQu
         bid_toman: bid,
         high_toman: m.day_high.as_deref().and_then(parse_rial_str_to_toman),
         low_toman: m.day_low.as_deref().and_then(parse_rial_str_to_toman),
-        change_24h_pct: m.day_change.as_deref().and_then(|s| s.parse::<f64>().ok()),
+        change_24h_pct: m
+            .day_change
+            .as_deref()
+            .and_then(|s| s.parse::<f64>().ok())
+            .filter(|v| v.is_finite()),
         quoted_at_unix: Some(now_unix),
         url: "https://nobitex.ir/usdt/".to_owned(),
     }])
@@ -189,12 +193,20 @@ pub fn parse_wallex_json(body: &str, now_unix: i64) -> Result<Vec<RawExchangeQuo
         .ask_price
         .as_deref()
         .and_then(parse_whole_int_str)
-        .or_else(|| stats.last_price.as_deref().and_then(parse_whole_int_str))
+        .filter(|&v| v > 0)
+        .or_else(|| {
+            stats
+                .last_price
+                .as_deref()
+                .and_then(parse_whole_int_str)
+                .filter(|&v| v > 0)
+        })
         .unwrap_or(0);
     let bid = stats
         .bid_price
         .as_deref()
         .and_then(parse_whole_int_str)
+        .filter(|&v| v > 0)
         .unwrap_or(0);
 
     if ask <= 0 {
@@ -210,9 +222,17 @@ pub fn parse_wallex_json(body: &str, now_unix: i64) -> Result<Vec<RawExchangeQuo
         tier: SourceTier::Tier1Direct,
         ask_toman: ask,
         bid_toman: bid,
-        high_toman: stats.high_24h.as_deref().and_then(parse_whole_int_str),
-        low_toman: stats.low_24h.as_deref().and_then(parse_whole_int_str),
-        change_24h_pct: stats.change_24h,
+        high_toman: stats
+            .high_24h
+            .as_deref()
+            .and_then(parse_whole_int_str)
+            .filter(|&v| v > 0),
+        low_toman: stats
+            .low_24h
+            .as_deref()
+            .and_then(parse_whole_int_str)
+            .filter(|&v| v > 0),
+        change_24h_pct: stats.change_24h.filter(|v| v.is_finite()),
         quoted_at_unix: Some(now_unix),
         url: "https://wallex.ir/markets/usdt".to_owned(),
     }])
@@ -280,9 +300,17 @@ pub fn parse_bitpin_json(body: &str, now_unix: i64) -> Result<Vec<RawExchangeQuo
         tier: SourceTier::Tier1Direct,
         ask_toman: ask,
         bid_toman: 0, // Tickers endpoint exposes unified last price without separate bid
-        high_toman: item.high.as_deref().and_then(parse_whole_int_str),
-        low_toman: item.low.as_deref().and_then(parse_whole_int_str),
-        change_24h_pct: item.daily_change_price,
+        high_toman: item
+            .high
+            .as_deref()
+            .and_then(parse_whole_int_str)
+            .filter(|&v| v > 0),
+        low_toman: item
+            .low
+            .as_deref()
+            .and_then(parse_whole_int_str)
+            .filter(|&v| v > 0),
+        change_24h_pct: item.daily_change_price.filter(|v| v.is_finite()),
         quoted_at_unix: Some(ts),
         url: "https://bitpin.ir/coin/USDT/".to_owned(),
     }])
@@ -376,11 +404,15 @@ pub fn parse_ompfinex_json(
         bid_toman: 0,
         high_toman: parse_price(item.max_price.as_deref()).filter(|&v| v > 0),
         low_toman: parse_price(item.min_price.as_deref()).filter(|&v| v > 0),
-        change_24h_pct: item.day_change_percent.as_ref().and_then(|v| match v {
-            serde_json::Value::Number(n) => n.as_f64(),
-            serde_json::Value::String(s) => s.parse::<f64>().ok(),
-            _ => None,
-        }),
+        change_24h_pct: item
+            .day_change_percent
+            .as_ref()
+            .and_then(|v| match v {
+                serde_json::Value::Number(n) => n.as_f64(),
+                serde_json::Value::String(s) => s.parse::<f64>().ok(),
+                _ => None,
+            })
+            .filter(|v| v.is_finite()),
         quoted_at_unix: Some(now_unix),
         url: "https://ompfinex.com/markets/usdt-irr".to_owned(),
     }])
@@ -408,10 +440,7 @@ async fn get_text(
         return Err(SourceError::HttpStatus { source_id, status });
     }
 
-    res.text().await.map_err(|e| SourceError::Transport {
-        source_id,
-        message: e.to_string(),
-    })
+    read_bounded_text(res, source_id, MAX_UPSTREAM_JSON_BYTES).await
 }
 
 #[cfg(test)]

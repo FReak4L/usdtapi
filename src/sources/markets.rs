@@ -14,7 +14,7 @@ use crate::domain::{
     AssetCategory, CryptoAsset, SourceId, TgjuAsset, parse_micro_usd, parse_rial_str_to_toman,
 };
 use crate::jalali::to_ascii_digits;
-use crate::sources::{ConditionalFetch, SourceError};
+use crate::sources::{ConditionalFetch, MAX_UPSTREAM_JSON_BYTES, SourceError, read_bounded_text};
 
 const TGJU_AJAX_URL: &str = "https://call.tgju.org/ajax.json";
 const BINANCE_VISION_URL: &str = "https://data-api.binance.vision/api/v3/ticker/24hr?symbols=%5B%22BTCUSDT%22,%22ETHUSDT%22,%22TONUSDT%22,%22SOLUSDT%22,%22DOGEUSDT%22,%22TRXUSDT%22,%22BNBUSDT%22,%22XRPUSDT%22,%22ADAUSDT%22%5D";
@@ -108,10 +108,7 @@ pub async fn fetch_tgju_markets(
         .and_then(|v| v.to_str().ok())
         .map(ToOwned::to_owned);
 
-    let body = res.text().await.map_err(|e| SourceError::Transport {
-        source_id: SourceId::TgjuMarket,
-        message: e.to_string(),
-    })?;
+    let body = read_bounded_text(res, SourceId::TgjuMarket, MAX_UPSTREAM_JSON_BYTES).await?;
 
     let data = parse_tgju_ajax_json(&body)?;
     Ok(ConditionalFetch::Modified {
@@ -133,8 +130,8 @@ pub fn parse_tgju_ajax_json(body: &str) -> Result<(Vec<TgjuAsset>, Vec<TgjuAsset
 
     let mut gold = Vec::with_capacity(GOLD_DEFS.len());
     for (key, sym, name_en, name_fa, is_toman) in GOLD_DEFS {
-        if let Some(raw) = current.get(key) {
-            gold.push(build_tgju_asset(
+        if let Some(raw) = current.get(key)
+            && let Some(asset) = build_tgju_asset(
                 key,
                 sym,
                 name_en,
@@ -142,22 +139,19 @@ pub fn parse_tgju_ajax_json(body: &str) -> Result<(Vec<TgjuAsset>, Vec<TgjuAsset
                 AssetCategory::Gold,
                 is_toman,
                 raw,
-            ));
+            )
+        {
+            gold.push(asset);
         }
     }
 
     let mut fiat = Vec::with_capacity(FIAT_DEFS.len());
     for (key, sym, name_en, name_fa) in FIAT_DEFS {
-        if let Some(raw) = current.get(key) {
-            fiat.push(build_tgju_asset(
-                key,
-                sym,
-                name_en,
-                name_fa,
-                AssetCategory::Fiat,
-                true,
-                raw,
-            ));
+        if let Some(raw) = current.get(key)
+            && let Some(asset) =
+                build_tgju_asset(key, sym, name_en, name_fa, AssetCategory::Fiat, true, raw)
+        {
+            fiat.push(asset);
         }
     }
 
@@ -178,7 +172,7 @@ fn build_tgju_asset(
     category: AssetCategory,
     is_toman: bool,
     raw: &TgjuAjaxItem,
-) -> TgjuAsset {
+) -> Option<TgjuAsset> {
     let dir = match raw.dt.as_deref() {
         Some("high") => 1.0,
         Some("low") => -1.0,
@@ -188,29 +182,41 @@ fn build_tgju_asset(
         Some("low") => -1i64,
         _ => 1i64,
     };
-    let pct_abs = raw.dp.unwrap_or(0.0);
-    let change_pct = if dir == 0.0 { pct_abs } else { pct_abs * dir };
+    let pct_abs = raw.dp.filter(|v| v.is_finite()).unwrap_or(0.0).abs();
+    let change_pct = if dir == 0.0 {
+        raw.dp.filter(|v| v.is_finite()).unwrap_or(0.0)
+    } else {
+        pct_abs * dir
+    };
 
     let (price_toman, price_rial, price_usd, change_val) = if is_toman {
-        let p = raw.p.as_deref().and_then(parse_rial_str_to_toman);
+        let p = raw
+            .p
+            .as_deref()
+            .and_then(parse_rial_str_to_toman)
+            .filter(|&v| v > 0)?;
         let d = raw
             .d
             .as_deref()
             .and_then(parse_rial_str_to_toman)
             .unwrap_or(0)
-            * dir_i64;
-        (p, p.map(|t| t.saturating_mul(10)), None, d)
+            .saturating_mul(dir_i64);
+        (Some(p), Some(p.saturating_mul(10)), None, d)
     } else {
-        let usd = raw.p.as_deref().and_then(parse_comma_f64);
+        let usd = raw
+            .p
+            .as_deref()
+            .and_then(parse_comma_f64)
+            .filter(|&v| v > 0.0)?;
         let d = raw
             .d
             .as_deref()
             .and_then(parse_comma_f64)
-            .map_or(0, |v| (v.round() as i64) * dir_i64);
-        (None, None, usd, d)
+            .map_or(0, |v| (v.abs().round() as i64).saturating_mul(dir_i64));
+        (None, None, Some(usd), d)
     };
 
-    TgjuAsset {
+    Some(TgjuAsset {
         key: key.to_owned(),
         symbol: symbol.to_owned(),
         name_en: name_en.to_owned(),
@@ -222,7 +228,7 @@ fn build_tgju_asset(
         change_val,
         change_pct: (change_pct * 100.0).round() / 100.0,
         updated_time: raw.t.clone().unwrap_or_default(),
-    }
+    })
 }
 
 fn parse_comma_f64(raw: &str) -> Option<f64> {
@@ -269,10 +275,7 @@ pub async fn fetch_binance_vision(
         });
     }
 
-    let body = res.text().await.map_err(|e| SourceError::Transport {
-        source_id: SourceId::BinanceVision,
-        message: e.to_string(),
-    })?;
+    let body = read_bounded_text(res, SourceId::BinanceVision, MAX_UPSTREAM_JSON_BYTES).await?;
 
     parse_binance_vision_json(&body, usdt_median_toman)
 }
@@ -315,9 +318,24 @@ pub fn parse_binance_vision_json(
             price_usd,
             price_toman,
             price_rial: price_toman.saturating_mul(10),
-            change_24h_pct: t.price_change_percent.parse::<f64>().unwrap_or(0.0),
-            high_24h_usd: t.high_price.parse::<f64>().unwrap_or(0.0),
-            low_24h_usd: t.low_price.parse::<f64>().unwrap_or(0.0),
+            change_24h_pct: t
+                .price_change_percent
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite())
+                .unwrap_or(0.0),
+            high_24h_usd: t
+                .high_price
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite())
+                .unwrap_or(0.0),
+            low_24h_usd: t
+                .low_price
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite())
+                .unwrap_or(0.0),
         });
     }
 
