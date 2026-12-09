@@ -1,11 +1,13 @@
-//! Multi-asset exact currency & market conversion calculator.
+//! Table-driven multi-asset exact currency & market conversion calculator.
 //!
-//! Supports `IRT` (Toman), `IRR` (Rial), `USDT`, all 9 Binance Vision cryptos,
-//! all 8 TGJU gold/coin assets, and all 7 TGJU fiat currencies using a selectable
-//! USDT reference metric (`median | best_buy | best_sell | avg`).
+//! Supports `IRT` (Toman), `IRR` (Rial), `USDT`, all 41+ crypto assets, all 31+
+//! TGJU gold/coin/silver/bubble assets, all 36+ TGJU fiat currencies (using exact
+//! `price_micro_toman` for sub-Toman precision on `JPY`/`IQD`/`KRW`), and any
+//! custom runtime watchlist assets.
 
 use serde::{Deserialize, Serialize};
 
+use crate::catalog::{builtin_requires_usdt, resolve_builtin_symbol};
 use crate::domain::{MarketSnapshot, UsdtStats};
 
 /// Which USDT/IRT metric to anchor conversions against.
@@ -51,7 +53,7 @@ pub enum ConvertError {
     MarketDataUnavailable(String),
 }
 
-/// Conversion result payload returned by `GET /api/v1/convert`.
+/// Conversion result payload returned by `GET /api/v1/convert` and `POST /api/v1/convert/batch`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ConversionResult {
     pub amount: f64,
@@ -65,52 +67,59 @@ pub struct ConversionResult {
     pub snapshot_fetched_at_utc: String,
 }
 
-/// Canonicalize an asset code or Persian/English alias.
+/// Canonicalize a built-in asset code or Persian/English alias.
 pub fn canonical_asset_code(raw: &str) -> Option<&'static str> {
-    match raw.trim().to_ascii_uppercase().as_str() {
-        "IRT" | "TOMAN" | "TMN" => Some("IRT"),
-        "IRR" | "RIAL" | "RLS" => Some("IRR"),
-        "USDT" | "TETHER" => Some("USDT"),
-        "BTC" | "BITCOIN" => Some("BTC"),
-        "ETH" | "ETHEREUM" => Some("ETH"),
-        "TON" | "TONCOIN" => Some("TON"),
-        "SOL" | "SOLANA" => Some("SOL"),
-        "DOGE" | "DOGECOIN" => Some("DOGE"),
-        "TRX" | "TRON" => Some("TRX"),
-        "BNB" => Some("BNB"),
-        "XRP" | "RIPPLE" => Some("XRP"),
-        "ADA" | "CARDANO" => Some("ADA"),
-        "USD" | "DOLLAR" | "PRICE_DOLLAR_RL" => Some("USD"),
-        "EUR" | "EURO" | "PRICE_EUR" => Some("EUR"),
-        "AED" | "DIRHAM" | "PRICE_AED" => Some("AED"),
-        "GBP" | "POUND" | "PRICE_GBP" => Some("GBP"),
-        "CAD" | "PRICE_CAD" => Some("CAD"),
-        "AUD" | "PRICE_AUD" => Some("AUD"),
-        "TRY" | "LIRA" | "PRICE_TRY" => Some("TRY"),
-        "GERAM18" | "GOLD18" | "GOLD" => Some("GERAM18"),
-        "MESGHAL" => Some("MESGHAL"),
-        "ONS" | "XAU" => Some("ONS"),
-        "SEKEE" | "EMAMI" => Some("SEKEE"),
-        "SEKEB" | "BAHAR" => Some("SEKEB"),
-        "NIM" => Some("NIM"),
-        "ROB" => Some("ROB"),
-        "GERAMI" => Some("GERAMI"),
-        _ => None,
-    }
+    resolve_builtin_symbol(raw)
 }
 
-fn asset_requires_usdt(code: &str) -> bool {
-    matches!(
-        code,
-        "USDT" | "BTC" | "ETH" | "TON" | "SOL" | "DOGE" | "TRX" | "BNB" | "XRP" | "ADA" | "ONS"
-    )
+/// Resolve either a built-in catalog asset or a dynamic runtime-watchlist asset present in `snapshot`.
+fn resolve_symbol_in_snapshot(snapshot: &MarketSnapshot, raw: &str) -> Option<String> {
+    if let Some(builtin) = resolve_builtin_symbol(raw) {
+        return Some(builtin.to_owned());
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(c) = snapshot
+        .crypto
+        .iter()
+        .find(|c| c.symbol.eq_ignore_ascii_case(trimmed))
+    {
+        return Some(c.symbol.clone());
+    }
+    if let Some(t) = snapshot
+        .gold
+        .iter()
+        .chain(snapshot.fiat.iter())
+        .find(|a| a.symbol.eq_ignore_ascii_case(trimmed) || a.key.eq_ignore_ascii_case(trimmed))
+    {
+        return Some(t.symbol.clone());
+    }
+    None
+}
+
+fn asset_requires_usdt(snapshot: &MarketSnapshot, code: &str) -> bool {
+    if builtin_requires_usdt(code) {
+        return true;
+    }
+    if snapshot
+        .crypto
+        .iter()
+        .any(|c| c.symbol.eq_ignore_ascii_case(code))
+    {
+        return true;
+    }
+    snapshot.gold.iter().chain(snapshot.fiat.iter()).any(|a| {
+        a.symbol.eq_ignore_ascii_case(code) && a.price_toman.is_none() && a.price_usd.is_some()
+    })
 }
 
 /// Convert `amount` units of `from` into `to` using the current [`MarketSnapshot`].
 ///
-/// Pure Iranian/fiat/gold conversions (`IRT <-> IRR`, `EUR <-> IRT`, `GERAM18 <-> USD`)
-/// succeed without requiring USDT. When USDT is required and `metric == BestSell`, returns
-/// `MarketDataUnavailable` if no valid bid exists rather than silently substituting ask median.
+/// Pure Iranian/fiat/gold conversions (`IRT <-> IRR`, `EUR <-> IRT`, `GERAM18 <-> USD`,
+/// `JPY <-> IRT`) succeed without requiring USDT. When USDT is required and
+/// `metric == BestSell`, returns `MarketDataUnavailable` if no valid bid exists.
 pub fn convert_assets(
     snapshot: &MarketSnapshot,
     amount: f64,
@@ -122,9 +131,9 @@ pub fn convert_assets(
         return Err(ConvertError::InvalidAmount);
     }
 
-    let from = canonical_asset_code(from_raw)
+    let from = resolve_symbol_in_snapshot(snapshot, from_raw)
         .ok_or_else(|| ConvertError::UnsupportedAsset(from_raw.to_owned()))?;
-    let to = canonical_asset_code(to_raw)
+    let to = resolve_symbol_in_snapshot(snapshot, to_raw)
         .ok_or_else(|| ConvertError::UnsupportedAsset(to_raw.to_owned()))?;
 
     let usdt_toman = snapshot
@@ -133,22 +142,23 @@ pub fn convert_assets(
         .and_then(|u| pick_usdt_toman(&u.stats, metric))
         .filter(|&v| v > 0);
 
-    if (asset_requires_usdt(from) || asset_requires_usdt(to)) && usdt_toman.is_none() {
+    if (asset_requires_usdt(snapshot, &from) || asset_requires_usdt(snapshot, &to))
+        && usdt_toman.is_none()
+    {
         return Err(ConvertError::MarketDataUnavailable("USDT".to_owned()));
     }
 
-    let from_toman = asset_unit_in_toman(snapshot, from, usdt_toman)?;
-    let to_toman = asset_unit_in_toman(snapshot, to, usdt_toman)?;
+    let from_toman = asset_unit_in_toman(snapshot, &from, usdt_toman)?;
+    let to_toman = asset_unit_in_toman(snapshot, &to, usdt_toman)?;
 
     let unit_rate = from_toman / to_toman;
     let raw_result = amount * unit_rate;
     if !raw_result.is_finite() || !unit_rate.is_finite() {
         return Err(ConvertError::InvalidAmount);
     }
-    let result = round_smart(raw_result, to);
-    let rounded_unit_rate = round_unit_rate(unit_rate, to);
+    let result = round_smart(raw_result, &to);
+    let rounded_unit_rate = round_unit_rate(unit_rate, &to);
 
-    // Avoid silent i64::MAX saturation when raw_result exceeds safe exact-integer bounds (2^53).
     let result_rounded_toman = if to == "IRT" {
         safe_f64_to_i64(raw_result.round())
     } else if to == "IRR" {
@@ -159,8 +169,8 @@ pub fn convert_assets(
 
     Ok(ConversionResult {
         amount,
-        from: from.to_owned(),
-        to: to.to_owned(),
+        from,
+        to,
         result,
         result_rounded_toman,
         unit_rate: rounded_unit_rate,
@@ -193,53 +203,55 @@ fn asset_unit_in_toman(
     usdt_toman: Option<i64>,
 ) -> Result<f64, ConvertError> {
     match code {
-        "IRT" => Ok(1.0),
-        "IRR" => Ok(0.1),
+        "IRT" => return Ok(1.0),
+        "IRR" => return Ok(0.1),
         "USDT" => {
             let u =
                 usdt_toman.ok_or_else(|| ConvertError::MarketDataUnavailable("USDT".to_owned()))?;
-            Ok(u as f64)
+            return Ok(u as f64);
         }
-        "BTC" | "ETH" | "TON" | "SOL" | "DOGE" | "TRX" | "BNB" | "XRP" | "ADA" => {
-            let u =
-                usdt_toman.ok_or_else(|| ConvertError::MarketDataUnavailable("USDT".to_owned()))?;
-            let asset = snapshot
-                .crypto
-                .iter()
-                .find(|c| c.symbol.eq_ignore_ascii_case(code))
-                .ok_or_else(|| ConvertError::MarketDataUnavailable(code.to_owned()))?;
-            if asset.price_micro_usd <= 0 {
-                return Err(ConvertError::MarketDataUnavailable(code.to_owned()));
-            }
+        _ => {}
+    }
+
+    // 1. Check live crypto slice (USD-priced via micro_usd * usdt_toman, or direct Toman fallback for TON)
+    if let Some(asset) = snapshot
+        .crypto
+        .iter()
+        .find(|c| c.symbol.eq_ignore_ascii_case(code))
+    {
+        if asset.price_micro_usd > 0
+            && let Some(u) = usdt_toman
+        {
             let usd = (asset.price_micro_usd as f64) / 1_000_000.0;
-            Ok(usd * (u as f64))
+            return Ok(usd * (u as f64));
         }
-        "ONS" => {
+        if asset.price_toman > 0 {
+            return Ok(asset.price_toman as f64);
+        }
+        return Err(ConvertError::MarketDataUnavailable(code.to_owned()));
+    }
+
+    // 2. Check TGJU Gold/Coin/Silver/Bubble & Fiat slices (preferring exact price_micro_toman!)
+    if let Some(asset) = snapshot
+        .gold
+        .iter()
+        .chain(snapshot.fiat.iter())
+        .find(|a| a.symbol.eq_ignore_ascii_case(code) || a.key.eq_ignore_ascii_case(code))
+    {
+        if let Some(micro_t) = asset.price_micro_toman.filter(|&v| v > 0) {
+            return Ok((micro_t as f64) / 1_000_000.0);
+        }
+        if let Some(toman) = asset.price_toman.filter(|&v| v > 0) {
+            return Ok(toman as f64);
+        }
+        if let Some(usd) = asset.price_usd.filter(|&v| v > 0.0) {
             let u =
                 usdt_toman.ok_or_else(|| ConvertError::MarketDataUnavailable("USDT".to_owned()))?;
-            let asset = snapshot
-                .gold
-                .iter()
-                .find(|g| g.symbol.eq_ignore_ascii_case("ONS"))
-                .ok_or_else(|| ConvertError::MarketDataUnavailable(code.to_owned()))?;
-            let usd = asset
-                .price_usd
-                .filter(|&v| v > 0.0)
-                .ok_or_else(|| ConvertError::MarketDataUnavailable(code.to_owned()))?;
-            Ok(usd * (u as f64))
-        }
-        _ => {
-            let found = snapshot
-                .gold
-                .iter()
-                .chain(snapshot.fiat.iter())
-                .find(|a| a.symbol.eq_ignore_ascii_case(code) || a.key.eq_ignore_ascii_case(code))
-                .and_then(|a| a.price_toman)
-                .filter(|&p| p > 0)
-                .ok_or_else(|| ConvertError::MarketDataUnavailable(code.to_owned()))?;
-            Ok(found as f64)
+            return Ok(usd * (u as f64));
         }
     }
+
+    Err(ConvertError::MarketDataUnavailable(code.to_owned()))
 }
 
 fn round_smart(val: f64, target_asset: &str) -> f64 {
@@ -261,7 +273,6 @@ fn round_unit_rate(val: f64, target_asset: &str) -> f64 {
         "BTC" | "ETH" => 100_000_000.0,
         _ => 1_000_000.0,
     };
-    // Preserve full precision for tiny inverse rates (e.g. 1 IRT -> BTC ~ 6.7e-11)
     if val.abs() > 0.0 && val.abs() < 10.0 / factor {
         val
     } else {
@@ -330,8 +341,25 @@ mod tests {
             name_fa: "طلای ۱۸ عیار".to_owned(),
             category: AssetCategory::Gold,
             price_toman: Some(26_000_000),
+            price_micro_toman: Some(26_000_000_000_000),
             price_rial: Some(260_000_000),
             price_usd: None,
+            unit_multiplier: 1,
+            change_val: 0,
+            change_pct: 0.0,
+            updated_time: "19:00".to_owned(),
+        }]);
+        snap.fiat = Arc::from([TgjuAsset {
+            key: "price_jpy".to_owned(),
+            symbol: "JPY".to_owned(),
+            name_en: "Japanese Yen".to_owned(),
+            name_fa: "ین ژاپن".to_owned(),
+            category: AssetCategory::Fiat,
+            price_toman: Some(1_825),
+            price_micro_toman: Some(1_825_090_000),
+            price_rial: Some(18_251),
+            price_usd: None,
+            unit_multiplier: 100,
             change_val: 0,
             change_pct: 0.0,
             updated_time: "19:00".to_owned(),
@@ -360,19 +388,24 @@ mod tests {
         if let Ok(res) = r3 {
             assert!((res.result - 25_000.0).abs() < 1e-6);
         }
+
+        // Exact micro-Toman precision on JPY (1000 JPY = 1,825,090 Toman, NOT 1,825,000!)
+        let r4 = convert_assets(&snap, 1000.0, "jpy", "irt", ConversionMetric::Median);
+        assert!(r4.is_ok());
+        if let Ok(res) = r4 {
+            assert_eq!(res.result_rounded_toman, Some(1_825_090));
+        }
     }
 
     #[test]
     fn pure_fiat_pair_works_without_usdt_and_tiny_unit_rate_preserved() {
         let mut snap = sample_snapshot();
-        // Tiny inverse rate IRT -> BTC must NOT underflow to 0.0
         let inv = convert_assets(&snap, 150_000_000.0, "irt", "btc", ConversionMetric::Median);
         assert!(inv.is_ok());
         if let Ok(r) = inv {
             assert!(r.unit_rate > 0.0);
         }
 
-        // Removing USDT still permits IRT <-> IRR and GERAM18 <-> IRT
         snap.usdt = None;
         let pure = convert_assets(&snap, 1000.0, "irt", "irr", ConversionMetric::Median);
         assert!(pure.is_ok());
