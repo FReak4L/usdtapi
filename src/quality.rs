@@ -280,13 +280,25 @@ pub fn evaluate_usdt_quotes(
     }
 
     // Stage 5: Compute refined Median, MAD, and clamped adaptive band over rescaled fresh asks.
-    let (ref_median, _) = compute_reference_median(&fresh_candidates, previous_median_toman);
+    // During flash-volatility (`volatile == true`), compute MAD strictly over fresh Tier-1 quotes
+    // so lagging Tier-2 aggregators cannot inflate MAD and sneak back into the trusted set.
+    let (ref_median, is_volatile) =
+        compute_reference_median(&fresh_candidates, previous_median_toman);
+    let volatile = volatile || is_volatile;
     let ref_f = ref_median as f64;
 
-    let mut abs_devs: Vec<f64> = fresh_candidates
-        .iter()
-        .map(|c| (c.ask as f64 - ref_f).abs())
-        .collect();
+    let mut abs_devs: Vec<f64> = if volatile {
+        fresh_candidates
+            .iter()
+            .filter(|c| c.quote.tier == SourceTier::Tier1Direct)
+            .map(|c| (c.ask as f64 - ref_f).abs())
+            .collect()
+    } else {
+        fresh_candidates
+            .iter()
+            .map(|c| (c.ask as f64 - ref_f).abs())
+            .collect()
+    };
     let mad_toman = median_f64(&mut abs_devs);
     let mad_pct = if ref_f > 0.0 {
         (mad_toman / ref_f) * 100.0
@@ -295,12 +307,7 @@ pub fn evaluate_usdt_quotes(
     };
 
     let raw_band = mad_pct * params.mad_multiplier;
-    let effective_floor = if volatile {
-        (params.dev_tolerance_pct * 1.5).min(params.max_band_pct)
-    } else {
-        params.dev_tolerance_pct
-    };
-    let band_pct = raw_band.clamp(effective_floor, params.max_band_pct);
+    let band_pct = raw_band.clamp(params.dev_tolerance_pct, params.max_band_pct);
 
     // Stage 6: Outlier filtering + independent BAD_BID check + log-return & Modified Z-score.
     let mut trusted: Vec<TrustedExchange> = Vec::with_capacity(fresh_candidates.len());
