@@ -194,8 +194,50 @@ impl Default for HttpRuntimeConfig {
     }
 }
 
+/// Custom Binance Vision crypto asset added via runtime watchlist (zero SSRF: symbol only).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomCryptoAsset {
+    pub symbol: String,
+    pub name_en: String,
+    #[serde(default)]
+    pub name_fa: String,
+}
+
+/// Custom TGJU `ajax.json` asset extracted from the already-fetched TGJU feed (zero SSRF).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomTgjuAsset {
+    pub key: String,
+    pub symbol: String,
+    pub name_en: String,
+    #[serde(default)]
+    pub name_fa: String,
+    /// `"gold" | "coin" | "fiat"`
+    #[serde(default = "default_custom_tgju_category")]
+    pub category: String,
+    /// Rial-to-Toman divisor (`10` for 1-unit, `1000` for 100-unit, `0` for USD-quoted).
+    #[serde(default = "default_custom_tgju_divisor")]
+    pub unit_divisor: i64,
+}
+
+fn default_custom_tgju_category() -> String {
+    "fiat".to_owned()
+}
+
+const fn default_custom_tgju_divisor() -> i64 {
+    10
+}
+
+/// Runtime asset enable/disable and custom watchlist controls.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AssetsRuntimeConfig {
+    pub disabled: Vec<String>,
+    pub custom_crypto: Vec<CustomCryptoAsset>,
+    pub custom_tgju: Vec<CustomTgjuAsset>,
+}
+
 /// Current persisted [`RuntimeConfig`] schema version (incremented on additive evolutions).
-pub const CURRENT_CONFIG_SCHEMA_VERSION: u32 = 2;
+pub const CURRENT_CONFIG_SCHEMA_VERSION: u32 = 3;
 
 const fn default_config_schema_version() -> u32 {
     CURRENT_CONFIG_SCHEMA_VERSION
@@ -212,6 +254,8 @@ pub struct RuntimeConfig {
     pub sources: BTreeMap<String, SourceSchedule>,
     pub storage: StorageRuntimeConfig,
     pub http: HttpRuntimeConfig,
+    #[serde(default)]
+    pub assets: AssetsRuntimeConfig,
 }
 
 impl Default for RuntimeConfig {
@@ -227,6 +271,7 @@ impl Default for RuntimeConfig {
             sources,
             storage: StorageRuntimeConfig::default(),
             http: HttpRuntimeConfig::default(),
+            assets: AssetsRuntimeConfig::default(),
         }
     }
 }
@@ -282,6 +327,7 @@ impl RuntimeConfig {
             quality: self.quality.clone(),
             sources: map,
             manual_poll_cooldown_sec: self.http.manual_poll_cooldown_sec,
+            assets: self.assets.clone(),
         }
     }
 
@@ -468,6 +514,67 @@ impl RuntimeConfig {
             });
         }
 
+        // Assets runtime watchlist bounds (strict ASCII, capped counts -> zero SSRF / DoS)
+        if self.assets.disabled.len() > 200 {
+            errs.push(ValidationViolation {
+                field: "assets.disabled".to_owned(),
+                reason: "at most 200 disabled asset symbols allowed".to_owned(),
+            });
+        }
+        if self.assets.custom_crypto.len() > 50 {
+            errs.push(ValidationViolation {
+                field: "assets.custom_crypto".to_owned(),
+                reason: "at most 50 custom crypto assets allowed".to_owned(),
+            });
+        }
+        for (idx, item) in self.assets.custom_crypto.iter().enumerate() {
+            let sym = item.symbol.trim();
+            if !(2..=12).contains(&sym.len())
+                || !sym
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+            {
+                errs.push(ValidationViolation {
+                    field: format!("assets.custom_crypto[{idx}].symbol"),
+                    reason: "must match ^[A-Z0-9]{2,12}$".to_owned(),
+                });
+            }
+        }
+        if self.assets.custom_tgju.len() > 50 {
+            errs.push(ValidationViolation {
+                field: "assets.custom_tgju".to_owned(),
+                reason: "at most 50 custom TGJU assets allowed".to_owned(),
+            });
+        }
+        for (idx, item) in self.assets.custom_tgju.iter().enumerate() {
+            let key = item.key.trim();
+            if !(2..=40).contains(&key.len())
+                || !key
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+            {
+                errs.push(ValidationViolation {
+                    field: format!("assets.custom_tgju[{idx}].key"),
+                    reason: "must match ^[a-z0-9_-]{2,40}$".to_owned(),
+                });
+            }
+            if !matches!(item.unit_divisor, 0 | 10 | 100 | 1000) {
+                errs.push(ValidationViolation {
+                    field: format!("assets.custom_tgju[{idx}].unit_divisor"),
+                    reason: "must be one of 0 (USD), 10, 100, or 1000".to_owned(),
+                });
+            }
+            if !matches!(
+                item.category.to_ascii_lowercase().as_str(),
+                "gold" | "coin" | "fiat"
+            ) {
+                errs.push(ValidationViolation {
+                    field: format!("assets.custom_tgju[{idx}].category"),
+                    reason: "must be one of gold, coin, or fiat".to_owned(),
+                });
+            }
+        }
+
         if errs.is_empty() { Ok(()) } else { Err(errs) }
     }
 
@@ -572,6 +679,39 @@ impl RuntimeConfig {
             }
         }
 
+        if let Some(ref a) = patch.assets {
+            if let Some(ref disabled) = a.disabled {
+                next.assets.disabled = disabled
+                    .iter()
+                    .map(|s| s.trim().to_ascii_uppercase())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+            }
+            if let Some(ref custom_crypto) = a.custom_crypto {
+                next.assets.custom_crypto = custom_crypto
+                    .iter()
+                    .map(|c| CustomCryptoAsset {
+                        symbol: c.symbol.trim().to_ascii_uppercase(),
+                        name_en: c.name_en.trim().to_owned(),
+                        name_fa: c.name_fa.trim().to_owned(),
+                    })
+                    .collect();
+            }
+            if let Some(ref custom_tgju) = a.custom_tgju {
+                next.assets.custom_tgju = custom_tgju
+                    .iter()
+                    .map(|c| CustomTgjuAsset {
+                        key: c.key.trim().to_ascii_lowercase(),
+                        symbol: c.symbol.trim().to_ascii_uppercase(),
+                        name_en: c.name_en.trim().to_owned(),
+                        name_fa: c.name_fa.trim().to_owned(),
+                        category: c.category.trim().to_ascii_lowercase(),
+                        unit_divisor: c.unit_divisor,
+                    })
+                    .collect();
+            }
+        }
+
         next.validate()?;
         next.version = self.version.saturating_add(1);
         Ok(next)
@@ -590,6 +730,7 @@ impl RuntimeConfig {
             sources: Some(map),
             storage: None,
             http: None,
+            assets: None,
         })
     }
 }
@@ -601,6 +742,14 @@ pub struct RuntimeConfigPatch {
     pub sources: Option<BTreeMap<String, SourcePatch>>,
     pub storage: Option<StoragePatch>,
     pub http: Option<HttpPatch>,
+    pub assets: Option<AssetsPatch>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct AssetsPatch {
+    pub disabled: Option<Vec<String>>,
+    pub custom_crypto: Option<Vec<CustomCryptoAsset>>,
+    pub custom_tgju: Option<Vec<CustomTgjuAsset>>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
