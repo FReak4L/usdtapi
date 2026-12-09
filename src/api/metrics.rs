@@ -289,6 +289,31 @@ impl MetricsRegistry {
                 "usdtapi_usdt_quorum_ok {}",
                 u8::from(usdt.stats.quorum_ok)
             );
+
+            if !usdt.validators.is_empty() {
+                let _ = writeln!(
+                    out,
+                    "# HELP usdtapi_validator_decisions Latest tick per-validator quote outcomes."
+                );
+                let _ = writeln!(out, "# TYPE usdtapi_validator_decisions gauge");
+                for v in &usdt.validators {
+                    let _ = writeln!(
+                        out,
+                        "usdtapi_validator_decisions{{validator=\"{}\",outcome=\"passed\"}} {}",
+                        v.id, v.passed
+                    );
+                    let _ = writeln!(
+                        out,
+                        "usdtapi_validator_decisions{{validator=\"{}\",outcome=\"flagged\"}} {}",
+                        v.id, v.flagged
+                    );
+                    let _ = writeln!(
+                        out,
+                        "usdtapi_validator_decisions{{validator=\"{}\",outcome=\"rejected\"}} {}",
+                        v.id, v.rejected
+                    );
+                }
+            }
         }
 
         // Group each per-source metric family contiguously (never interleave families!).

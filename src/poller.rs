@@ -26,7 +26,7 @@ use crate::domain::{
     CircuitState, CryptoAsset, MarketSnapshot, RawExchangeQuote, SourceHealth, SourceId, TgjuAsset,
 };
 use crate::jalali::{format_jalali_tehran, format_rfc3339_utc, now_unix_secs};
-use crate::quality::{QualityParams, evaluate_usdt_quotes};
+use crate::quality::{QualityMemory, QualityParams, evaluate_usdt_quotes_with_memory};
 use crate::sources::{ConditionalFetch, SourcePayload, fetch_source};
 
 /// Per-source polling parameters controlled at runtime.
@@ -295,6 +295,8 @@ struct PollerInner {
     last_good_crypto: Arc<[CryptoAsset]>,
     /// Live `TON/IRT` Toman price piggybacked from Wallex (`TONTMN`) / Exir (`ton-irt`).
     last_ton_toman: Option<i64>,
+    /// Cross-tick temporal memory for V5 frozen-quote, V6 velocity, V9 drift, and V10 EWMA trust.
+    quality_memory: QualityMemory,
 }
 
 impl PollerInner {
@@ -445,6 +447,7 @@ impl MarketPoller {
                 last_good_fiat: Arc::from([]),
                 last_good_crypto: Arc::from([]),
                 last_ton_toman: None,
+                quality_memory: QualityMemory::new(),
             }),
             manual_in_flight: AtomicBool::new(false),
             last_manual_poll_unix: AtomicI64::new(0),
@@ -617,11 +620,12 @@ impl MarketPoller {
             if any_usdt_updated || inner.last_good_usdt.is_none() {
                 let combined_quotes = inner.collect_fresh_usdt_quotes(&settings, finish_now);
                 let prev_median = inner.last_good_usdt.as_ref().map(|u| u.stats.median_toman);
-                let evaluated = evaluate_usdt_quotes(
+                let evaluated = evaluate_usdt_quotes_with_memory(
                     combined_quotes,
                     &settings.quality,
                     finish_now,
                     prev_median,
+                    &mut inner.quality_memory,
                 );
 
                 if evaluated.stats.quorum_ok || inner.last_good_usdt.is_none() {
@@ -680,7 +684,13 @@ impl MarketPoller {
             let combined_quotes = inner.collect_fresh_usdt_quotes(&settings, now);
             if !combined_quotes.is_empty() {
                 let prev = inner.last_good_usdt.as_ref().map(|u| u.stats.median_toman);
-                let evaluated = evaluate_usdt_quotes(combined_quotes, &settings.quality, now, prev);
+                let evaluated = evaluate_usdt_quotes_with_memory(
+                    combined_quotes,
+                    &settings.quality,
+                    now,
+                    prev,
+                    &mut inner.quality_memory,
+                );
                 // Enforce the exact same LKG invariant as poll_due!
                 if evaluated.stats.quorum_ok || inner.last_good_usdt.is_none() {
                     inner.last_good_usdt = Some(Arc::new(evaluated));
