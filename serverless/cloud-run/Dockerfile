@@ -1,9 +1,9 @@
 # syntax=docker/dockerfile:1.7
-# Multi-stage pinned non-root Cloud Run build for the unmodified `usdtapi` binary (0 LOC adapter).
+# Multi-stage digest-pinned non-root Cloud Run build for the unmodified `usdtapi` binary (0 LOC adapter).
 # Build from the repository root:
 #   docker build -f serverless/cloud-run/Dockerfile -t usdtapi-cloud-run .
 
-FROM rust:1.89-slim-bookworm AS builder
+FROM rust:1.89-slim-bookworm@sha256:d7fc7de78bb8c1469933aeecbf801314d30d7d6e9f0578bba4cfa285bfa37fe6 AS builder
 WORKDIR /build
 
 # Pure cc/gcc build of non-FIPS aws-lc-sys without requiring CMake or Clang
@@ -17,7 +17,7 @@ COPY openapi ./openapi
 
 RUN cargo build --release --locked --bin usdtapi
 
-FROM debian:bookworm-slim AS runtime
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS runtime
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates \

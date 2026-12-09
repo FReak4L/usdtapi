@@ -6,8 +6,7 @@ on:
     - cron: "17 */4 * * *"
   workflow_dispatch:
 
-permissions:
-  contents: write
+permissions: {}
 
 concurrency:
   group: market-board-refresh
@@ -16,24 +15,41 @@ concurrency:
 jobs:
   update-market-board:
     name: Refresh 5 Fiats, 10 Cryptos & 5 Equities in README
+    if: github.event_name == 'schedule' || github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
+    permissions:
+      contents: write
     steps:
-      - name: Checkout repository
+      - name: Checkout main branch
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (node24)
+        with:
+          ref: main
+          persist-credentials: false
 
-      - name: Fetch live market snapshot & render README board
-        run: python3 scripts/update-market-board.py
-
-      - name: Commit & push updated README if changed
+      - name: Fetch live snapshot, commit & push README with retry
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          if git diff --quiet README.md; then
-            echo "No market board changes to commit."
-            exit 0
-          fi
+          set -euo pipefail
           git config user.name "Freak 4L"
           git config user.email "freakxray@proton.me"
-          git add README.md
-          git commit -m "chore(market-board): refresh live 5 fiats, 10 cryptos & 5 equities"
-          git pull --rebase origin main
-          git push origin HEAD:main
+          auth_header="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 -w0)"
+          for attempt in 1 2 3; do
+            git -c "http.https://github.com/.extraheader=${auth_header}" fetch origin main
+            git reset --hard origin/main
+            python3 scripts/update-market-board.py
+            if git diff --quiet README.md; then
+              echo "No market board changes to commit."
+              exit 0
+            fi
+            git add README.md
+            git commit -m "chore(market-board): refresh live 5 fiats, 10 cryptos & 5 equities"
+            if git -c "http.https://github.com/.extraheader=${auth_header}" push origin HEAD:main; then
+              exit 0
+            fi
+            echo "Push race detected on attempt ${attempt}/3; retrying..." >&2
+            sleep 3
+          done
+          echo "Failed to push market board update after 3 attempts." >&2
+          exit 1

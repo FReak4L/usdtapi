@@ -41,7 +41,7 @@ gcloud run deploy usdtapi \
   --timeout=3600 \
   --min-instances=0 \
   --max-instances=1 \
-  --set-env-vars="USDTAPI_DB_PATH=/tmp/usdtapi.db,USDTAPI_LOG_FORMAT=json"
+  --set-env-vars="^@^USDTAPI_DB_PATH=/tmp/usdtapi.db@USDTAPI_LOG_FORMAT=json@USDTAPI_TRUSTED_PROXIES=169.254.0.0/16,10.0.0.0/8,127.0.0.1/32,::1/128"
 ```
 
 Alternatively, replace `PROJECT_ID` and `REGION` in [`service.yaml`](./service.yaml) and apply declaratively:
@@ -76,5 +76,7 @@ With a `15s` edge cache TTL, even thousands of requests per minute collapse into
 ## Operational Notes
 
 - **Native `PORT` handling:** `usdtapi`'s `EnvConfig` automatically binds `0.0.0.0:$PORT` whenever `USDTAPI_BIND_ADDR` is unset, matching Cloud Run's port contract out of the box.
-- **Iranian Exchange Geo-Blocking (`UPSTREAM_PROXY_URL`):** If Iranian exchanges throttle GCP IP ranges in your region, bind `UPSTREAM_PROXY_URL` from Secret Manager to route upstream polls through an HTTP/HTTPS/SOCKS5 proxy.
+- **Iranian Exchange Geo-Blocking (`UPSTREAM_PROXY_URL`):** If Iranian exchanges throttle GCP IP ranges in your region, bind `UPSTREAM_PROXY_URL` from Secret Manager to route upstream polls through an HTTP/HTTPS proxy.
+- **Trusted Proxy CIDRs (`USDTAPI_TRUSTED_PROXIES`):** `service.yaml` configures `169.254.0.0/16,10.0.0.0/8,127.0.0.1/32,::1/128` so Cloud Run / GFE proxy peers preserve real client IPs for per-IP rate limiting and auth lockout.
+- **CPU Allocation (`cpu-throttling: "false"`):** `service.yaml` uses instance-based billing while warm so background polling stays alive between requests, while `minScale: "0"` still scales to zero when idle.
 - **Ephemeral `/tmp` SQLite:** `/tmp/usdtapi.db` is stored in-memory (`tmpfs` in gen2) and resets on scale-to-zero cold starts. For durable multi-day SQLite history, deploy on a persistent host (Fly.io volume / VPS).

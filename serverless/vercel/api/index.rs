@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use axum::Router;
 use axum::extract::{ConnectInfo, Request, State};
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, Method};
 use axum::middleware::{self, Next};
 use axum::response::Response;
 use tokio::sync::{Mutex, broadcast, watch};
@@ -175,11 +175,52 @@ async fn vercel_middleware(
     req.extensions_mut()
         .insert(ConnectInfo(SocketAddr::new(client_ip, 0)));
 
-    if req.uri().path() != "/health/live" {
+    if should_trigger_lazy_refresh(req.method(), req.uri().path()) {
         ensure_fresh_snapshot(&ctx).await;
     }
 
     next.run(req).await
+}
+
+/// Return `true` only for valid public market routes that consume snapshot data.
+fn should_trigger_lazy_refresh(method: &Method, path: &str) -> bool {
+    if *method == Method::POST {
+        return path == "/api/v1/convert/batch";
+    }
+    if *method != Method::GET && *method != Method::HEAD {
+        return false;
+    }
+    if matches!(
+        path,
+        "/api/v1/usdt"
+            | "/api/v1/usdt/exchanges"
+            | "/api/v1/usdt/top"
+            | "/api/v1/usdt/excluded"
+            | "/api/v1/usdt/validators"
+            | "/api/v1/usdt/arbitrage"
+            | "/api/v1/assets"
+            | "/api/v1/markets"
+            | "/api/v1/markets/crypto"
+            | "/api/v1/markets/gold"
+            | "/api/v1/markets/fiat"
+            | "/api/v1/convert"
+            | "/api/v1/history/daily"
+            | "/api/v1/history/samples"
+            | "/api/v1/stream"
+    ) {
+        return true;
+    }
+    if let Some(slug) = path.strip_prefix("/api/v1/usdt/exchanges/") {
+        return !slug.is_empty() && !slug.contains('/');
+    }
+    if let Some(rest) = path.strip_prefix("/api/v1/markets/") {
+        let mut parts = rest.split('/');
+        return matches!(
+            (parts.next(), parts.next(), parts.next()),
+            (Some(cat), Some(sym), None) if !cat.is_empty() && !sym.is_empty()
+        );
+    }
+    false
 }
 
 async fn ensure_fresh_snapshot(ctx: &VercelContext) {
@@ -211,8 +252,13 @@ fn snapshot_needs_refresh(snap: &MarketSnapshot, now_unix: i64, refresh_sec: u64
 }
 
 fn extract_vercel_client_ip(headers: &HeaderMap, trusted_proxies: &[IpNet]) -> IpAddr {
-    if let Some(ip) = parse_forwarded_header(headers, "x-vercel-forwarded-for", trusted_proxies) {
-        return ip;
+    if headers.contains_key("x-vercel-forwarded-for") {
+        return parse_forwarded_header(headers, "x-vercel-forwarded-for", trusted_proxies)
+            .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    }
+    if headers.contains_key("x-forwarded-for") {
+        return parse_forwarded_header(headers, "x-forwarded-for", trusted_proxies)
+            .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
     }
     if let Some(ip) = headers
         .get_all("x-real-ip")
@@ -222,9 +268,6 @@ fn extract_vercel_client_ip(headers: &HeaderMap, trusted_proxies: &[IpNet]) -> I
         .and_then(|s| s.trim().parse::<IpAddr>().ok())
         .filter(|ip| !is_trusted_proxy(*ip, trusted_proxies))
     {
-        return ip;
-    }
-    if let Some(ip) = parse_forwarded_header(headers, "x-forwarded-for", trusted_proxies) {
         return ip;
     }
     IpAddr::V4(Ipv4Addr::LOCALHOST)
@@ -433,5 +476,147 @@ mod tests {
         assert_eq!(parse_refresh_sec(None), 30);
         assert_eq!(parse_refresh_sec(Some("45")), 45);
         assert_eq!(parse_refresh_sec(Some("not-a-number")), 30);
+    }
+
+    #[test]
+    fn should_trigger_lazy_refresh_gates_public_market_routes_strictly() {
+        for path in [
+            "/api/v1/usdt",
+            "/api/v1/usdt/exchanges",
+            "/api/v1/usdt/exchanges/nobitex",
+            "/api/v1/usdt/top",
+            "/api/v1/usdt/excluded",
+            "/api/v1/usdt/validators",
+            "/api/v1/usdt/arbitrage",
+            "/api/v1/assets",
+            "/api/v1/markets",
+            "/api/v1/markets/crypto",
+            "/api/v1/markets/gold",
+            "/api/v1/markets/fiat",
+            "/api/v1/markets/crypto/btc",
+            "/api/v1/convert",
+            "/api/v1/history/daily",
+            "/api/v1/history/samples",
+            "/api/v1/stream",
+        ] {
+            assert!(should_trigger_lazy_refresh(&Method::GET, path));
+            assert!(should_trigger_lazy_refresh(&Method::HEAD, path));
+            assert!(!should_trigger_lazy_refresh(&Method::POST, path));
+        }
+
+        assert!(should_trigger_lazy_refresh(
+            &Method::POST,
+            "/api/v1/convert/batch"
+        ));
+        assert!(!should_trigger_lazy_refresh(
+            &Method::GET,
+            "/api/v1/convert/batch"
+        ));
+
+        for blocked in [
+            "/api/v1/admin/config",
+            "/api/v1/admin/poll",
+            "/api/v1/alerts",
+            "/api/v1/alerts/1",
+            "/health/live",
+            "/health/ready",
+            "/docs",
+            "/openapi.json",
+            "/metrics",
+            "/",
+            "/api/v1/unknown",
+            "/api/v1/usdt-evil",
+            "/api/v1/usdt/exchanges/",
+            "/api/v1/usdt/exchanges/a/b",
+            "/api/v1/markets/a",
+            "/api/v1/markets/a/b/c",
+        ] {
+            assert!(!should_trigger_lazy_refresh(&Method::GET, blocked));
+            assert!(!should_trigger_lazy_refresh(&Method::POST, blocked));
+        }
+    }
+
+    #[test]
+    fn extract_vercel_client_ip_aligns_multi_header_xff_and_xri_order() {
+        let trusted = [
+            IpNet::from(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            IpNet::parse("10.0.0.0/8")
+                .unwrap_or_else(|| IpNet::from(IpAddr::V4(Ipv4Addr::LOCALHOST))),
+        ];
+
+        // Multi-header XFF takes precedence over x-real-ip, using rightmost non-trusted hop.
+        let mut h_xff = HeaderMap::new();
+        h_xff.append(
+            "x-forwarded-for",
+            axum::http::HeaderValue::from_static("1.1.1.1"),
+        );
+        h_xff.append(
+            "x-forwarded-for",
+            axum::http::HeaderValue::from_static("198.51.100.77, 10.20.30.40"),
+        );
+        h_xff.insert(
+            "x-real-ip",
+            axum::http::HeaderValue::from_static("203.0.113.9"),
+        );
+        assert_eq!(
+            extract_vercel_client_ip(&h_xff, &trusted),
+            IpAddr::V4(Ipv4Addr::new(198, 51, 100, 77))
+        );
+
+        // Trusted-only XFF must NOT fall back to spoofable x-real-ip.
+        let mut h_trusted_xff = HeaderMap::new();
+        h_trusted_xff.insert(
+            "x-forwarded-for",
+            axum::http::HeaderValue::from_static("10.0.0.1, 127.0.0.1"),
+        );
+        h_trusted_xff.insert(
+            "x-real-ip",
+            axum::http::HeaderValue::from_static("203.0.113.9"),
+        );
+        assert_eq!(
+            extract_vercel_client_ip(&h_trusted_xff, &trusted),
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        );
+
+        // Multi-header x-vercel-forwarded-for takes precedence over XFF & XRI.
+        let mut vercel_headers = HeaderMap::new();
+        vercel_headers.append(
+            "x-vercel-forwarded-for",
+            axum::http::HeaderValue::from_static("1.2.3.4"),
+        );
+        vercel_headers.append(
+            "x-vercel-forwarded-for",
+            axum::http::HeaderValue::from_static("203.0.113.55, 10.0.0.2"),
+        );
+        vercel_headers.insert(
+            "x-forwarded-for",
+            axum::http::HeaderValue::from_static("198.51.100.1"),
+        );
+        assert_eq!(
+            extract_vercel_client_ip(&vercel_headers, &trusted),
+            IpAddr::V4(Ipv4Addr::new(203, 0, 113, 55))
+        );
+
+        // Without XFF / x-vercel-forwarded-for, valid untrusted x-real-ip is accepted.
+        let mut h_xri = HeaderMap::new();
+        h_xri.insert(
+            "x-real-ip",
+            axum::http::HeaderValue::from_static("198.51.100.88"),
+        );
+        assert_eq!(
+            extract_vercel_client_ip(&h_xri, &trusted),
+            IpAddr::V4(Ipv4Addr::new(198, 51, 100, 88))
+        );
+
+        // Trusted-proxy x-real-ip is rejected.
+        let mut h_xri_trusted = HeaderMap::new();
+        h_xri_trusted.insert(
+            "x-real-ip",
+            axum::http::HeaderValue::from_static("10.1.2.3"),
+        );
+        assert_eq!(
+            extract_vercel_client_ip(&h_xri_trusted, &trusted),
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        );
     }
 }
