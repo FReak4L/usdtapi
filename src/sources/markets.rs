@@ -440,6 +440,15 @@ pub fn parse_binance_vision_json(
     )
 }
 
+fn parse_positive_f64(raw: &str) -> Option<f64> {
+    let v = raw.trim().parse::<f64>().ok()?;
+    if v.is_finite() && v > 0.0 {
+        Some(v)
+    } else {
+        None
+    }
+}
+
 /// Pure deterministic parser rejecting `BREAK`/halted tickers (`closeTime` > 15m old or `quoteVolume <= 0`).
 pub fn parse_binance_vision_json_with_config(
     body: &str,
@@ -503,15 +512,18 @@ pub fn parse_binance_vision_json_with_config(
             continue;
         };
 
-        let Some(micro_usd) = parse_micro_usd(&t.last_price) else {
+        let Some(price_usd) = parse_positive_f64(&t.last_price) else {
             continue;
         };
-        if micro_usd <= 0 {
-            continue;
-        }
-        let price_usd = (micro_usd as f64) / 1_000_000.0;
+        let micro_usd = parse_micro_usd(&t.last_price).unwrap_or(0);
         let price_toman = if usdt_median_toman > 0 {
-            ((i128::from(micro_usd) * i128::from(usdt_median_toman) + 500_000) / 1_000_000) as i64
+            let raw = price_usd * (usdt_median_toman as f64);
+            if raw.is_finite() && (0.0..=9_007_199_254_740_992.0).contains(&raw) {
+                raw.round() as i64
+            } else {
+                ((i128::from(micro_usd) * i128::from(usdt_median_toman) + 500_000) / 1_000_000)
+                    as i64
+            }
         } else {
             0
         };
@@ -650,6 +662,51 @@ mod tests {
         for url in urls {
             let commas = url.matches(',').count();
             assert!(commas < BINANCE_CHUNK_SIZE);
+        }
+    }
+
+    #[test]
+    fn binance_vision_preserves_sub_cent_and_sub_micro_usd_precision() {
+        let now_unix = 1_796_778_000i64;
+        let fresh_ms = (now_unix - 10) * 1_000;
+        let json_pepe = format!(
+            r#"[
+                {{"symbol":"PEPEUSDT","lastPrice":"0.00000649","priceChangePercent":"2.5","highPrice":"0.00000700","lowPrice":"0.00000600","quoteVolume":"5000000.0","closeTime":{fresh_ms}}}
+            ]"#
+        );
+        let res = parse_binance_vision_json_with_config(
+            &json_pepe,
+            300_000,
+            Some(now_unix),
+            &AssetsRuntimeConfig::default(),
+        );
+        assert!(res.is_ok());
+        if let Ok(items) = res {
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].symbol, "PEPE");
+            assert!((items[0].price_usd - 0.000_006_49).abs() < 1e-12);
+            assert_eq!(items[0].price_micro_usd, 6);
+            assert_eq!(items[0].price_toman, 2);
+        }
+
+        // Sub-micro coin ($0.00000049, micro_usd rounds to 0) MUST be preserved, NOT dropped!
+        let json_sub_micro = format!(
+            r#"[
+                {{"symbol":"PEPEUSDT","lastPrice":"0.00000049","priceChangePercent":"1.0","highPrice":"0.00000055","lowPrice":"0.00000045","quoteVolume":"100000.0","closeTime":{fresh_ms}}}
+            ]"#
+        );
+        let res2 = parse_binance_vision_json_with_config(
+            &json_sub_micro,
+            300_000,
+            Some(now_unix),
+            &AssetsRuntimeConfig::default(),
+        );
+        assert!(res2.is_ok());
+        if let Ok(items) = res2 {
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].symbol, "PEPE");
+            assert!((items[0].price_usd - 0.000_000_49).abs() < 1e-12);
+            assert_eq!(items[0].price_micro_usd, 0);
         }
     }
 }
