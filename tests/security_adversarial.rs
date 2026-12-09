@@ -601,3 +601,30 @@ async fn metrics_enforces_five_failure_auth_lockout_and_short_token_fails_closed
     assert_eq!(closed.status(), StatusCode::FORBIDDEN);
     assert_eq!(read_json(closed).await["error_code"], "ADMIN_API_DISABLED");
 }
+
+#[tokio::test]
+async fn strict_batch_convert_returns_503_with_retry_after_when_market_unavailable() {
+    // `build_sec_app` initializes with an empty MarketSnapshot (no USDT market data yet).
+    let app = build_sec_app(None, 30);
+    let res = app
+        .oneshot(
+            Request::post("/api/v1/convert/batch")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"strict":true,"items":[{"amount":10,"from":"USDT","to":"IRT"}]}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        res.headers()
+            .get(header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok()),
+        Some("10")
+    );
+    let json = read_json(res).await;
+    assert_eq!(json["error_code"], "UPSTREAM_UNAVAILABLE");
+    assert_eq!(json["retry_after_sec"], 10);
+}

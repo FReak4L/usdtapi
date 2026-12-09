@@ -1,7 +1,7 @@
 //! Bootstrap environment configuration and hyper-flexible Runtime Configuration
 //! with compile-time hard `min..=max` security bounds.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 #[cfg(feature = "server")]
 use std::net::SocketAddr;
@@ -820,6 +820,7 @@ impl RuntimeConfig {
                 reason: "at most 50 custom TGJU assets allowed".to_owned(),
             });
         }
+        let mut seen_tgju_symbols = BTreeSet::new();
         for (idx, item) in self.assets.custom_tgju.iter().enumerate() {
             let key = item.key.trim();
             if !(2..=40).contains(&key.len())
@@ -830,6 +831,33 @@ impl RuntimeConfig {
                 errs.push(ValidationViolation {
                     field: format!("assets.custom_tgju[{idx}].key"),
                     reason: "must match ^[a-z0-9_-]{2,40}$".to_owned(),
+                });
+            }
+            let sym = item.symbol.trim();
+            let sym_bytes = sym.as_bytes();
+            let sym_valid = (2..=16).contains(&sym_bytes.len())
+                && sym_bytes
+                    .first()
+                    .is_some_and(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+                && sym_bytes
+                    .iter()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_');
+            if !sym_valid {
+                errs.push(ValidationViolation {
+                    field: format!("assets.custom_tgju[{idx}].symbol"),
+                    reason: "must match ^[A-Z0-9][A-Z0-9_]{1,15}$".to_owned(),
+                });
+            } else if matches!(sym, "USDT" | "IRT" | "IRR") {
+                errs.push(ValidationViolation {
+                    field: format!("assets.custom_tgju[{idx}].symbol"),
+                    reason: format!(
+                        "reserved symbol '{sym}' cannot be used as a custom TGJU asset"
+                    ),
+                });
+            } else if !seen_tgju_symbols.insert(sym.to_owned()) {
+                errs.push(ValidationViolation {
+                    field: format!("assets.custom_tgju[{idx}].symbol"),
+                    reason: format!("duplicate custom TGJU symbol '{sym}'"),
                 });
             }
             if !matches!(item.unit_divisor, 0 | 10 | 100 | 1000) {
@@ -1243,5 +1271,58 @@ mod tests {
         assert!(IpNet::parse("10.0.0.0/-1").is_none());
         assert!(IpNet::parse("10.0.0.0/+8").is_none());
         assert!(IpNet::parse("not-an-ip/8").is_none());
+    }
+
+    #[test]
+    fn custom_tgju_symbol_validation_enforces_format_reserved_and_uniqueness() {
+        let make = |key: &str, symbol: &str| CustomTgjuAsset {
+            key: key.to_owned(),
+            symbol: symbol.to_owned(),
+            name_en: "Custom Gold".to_owned(),
+            name_fa: String::new(),
+            category: "gold".to_owned(),
+            unit_divisor: 10,
+        };
+
+        // Valid symbol with digits & underscore -> accepted
+        let mut ok_cfg = RuntimeConfig::default();
+        ok_cfg.assets.custom_tgju = vec![make("gold_custom_1", "GOLD_CUSTOM1")];
+        assert!(ok_cfg.validate().is_ok());
+
+        // Invalid formats: too short, leading underscore, hyphen/special chars, > 16 chars
+        for bad_sym in [
+            "",
+            "A",
+            "_GOLD",
+            "GOLD-1",
+            "GOLD!",
+            "gold_lower",
+            "ABCDEFGHIJKLMNOPQ",
+        ] {
+            let mut cfg = RuntimeConfig::default();
+            cfg.assets.custom_tgju = vec![make("valid_key", bad_sym)];
+            assert!(
+                cfg.validate().is_err(),
+                "expected invalid custom_tgju symbol '{bad_sym}' to be rejected"
+            );
+        }
+
+        // Reserved symbols -> rejected
+        for reserved in ["USDT", "IRT", "IRR"] {
+            let mut cfg = RuntimeConfig::default();
+            cfg.assets.custom_tgju = vec![make("valid_key", reserved)];
+            assert!(
+                cfg.validate().is_err(),
+                "expected reserved custom_tgju symbol '{reserved}' to be rejected"
+            );
+        }
+
+        // Duplicate symbols -> rejected
+        let mut dup_cfg = RuntimeConfig::default();
+        dup_cfg.assets.custom_tgju = vec![
+            make("custom_key_1", "MY_GOLD"),
+            make("custom_key_2", "MY_GOLD"),
+        ];
+        assert!(dup_cfg.validate().is_err());
     }
 }
