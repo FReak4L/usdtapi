@@ -40,6 +40,8 @@ pub enum StorageError {
     Closed,
     #[error("resource not found")]
     NotFound,
+    #[error("invalid configuration: {0}")]
+    InvalidConfig(String),
 }
 
 enum DbCmd {
@@ -607,21 +609,32 @@ fn run_wal_checkpoint(conn: &Connection) {
 }
 
 fn db_load_or_seed_config(conn: &mut Connection) -> Result<RuntimeConfig, StorageError> {
-    let raw: Option<String> = conn
+    let latest: Option<(i64, String)> = conn
         .query_row(
-            "SELECT config_json FROM runtime_config ORDER BY version DESC LIMIT 1",
+            "SELECT version, config_json FROM runtime_config ORDER BY version DESC LIMIT 1",
             [],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
-    if let Some(json) = raw {
-        let parsed: RuntimeConfig =
+    if let Some((db_ver, json)) = latest {
+        let mut parsed: RuntimeConfig =
             serde_json::from_str::<RuntimeConfig>(&json)?.migrate_from_persisted();
+        let db_ver_u64 = db_ver.max(0) as u64;
         if parsed.validate().is_ok() {
+            if parsed.version < db_ver_u64 {
+                parsed.version = db_ver_u64;
+            }
             Ok(parsed)
         } else {
-            warn!("persisted runtime_config failed validation; falling back to defaults");
-            Ok(RuntimeConfig::default())
+            warn!(
+                db_version = db_ver,
+                "persisted runtime_config failed validation; persisting monotonic default fallback"
+            );
+            let def = RuntimeConfig {
+                version: db_ver_u64.saturating_add(1),
+                ..RuntimeConfig::default()
+            };
+            db_save_config(conn, def, "fallback_default", "system", "{}")
         }
     } else {
         let def = RuntimeConfig::default();
@@ -631,15 +644,24 @@ fn db_load_or_seed_config(conn: &mut Connection) -> Result<RuntimeConfig, Storag
 
 fn db_save_config(
     conn: &mut Connection,
-    config: RuntimeConfig,
+    mut config: RuntimeConfig,
     action: &str,
     actor: &str,
     patch_json: &str,
 ) -> Result<RuntimeConfig, StorageError> {
     let now = now_unix_secs();
-    let cfg_json = serde_json::to_string(&config)?;
     let tx = conn.transaction()?;
-    // Strict INSERT (never INSERT OR REPLACE) so version collisions fail cleanly instead of silently overwriting.
+    let max_ver: i64 = tx.query_row(
+        "SELECT COALESCE(MAX(version), 0) FROM runtime_config",
+        [],
+        |r| r.get(0),
+    )?;
+    let min_next = (max_ver.max(0) as u64).saturating_add(1);
+    if config.version < min_next {
+        config.version = min_next;
+    }
+    let cfg_json = serde_json::to_string(&config)?;
+    // Strict INSERT (never INSERT OR REPLACE) with monotonic version enforcement.
     tx.execute(
         "INSERT INTO runtime_config (version, config_json, saved_at_unix) VALUES (?1, ?2, ?3)",
         params![config.version as i64, cfg_json, now],
@@ -700,7 +722,15 @@ fn db_rollback_config(
 
     let mut prev_cfg: RuntimeConfig =
         serde_json::from_str::<RuntimeConfig>(&json)?.migrate_from_persisted();
-    prev_cfg.version = (cur_ver as u64).saturating_add(1);
+    prev_cfg.validate().map_err(|errs| {
+        let summary = errs
+            .into_iter()
+            .map(|v| format!("{}: {}", v.field, v.reason))
+            .collect::<Vec<_>>()
+            .join("; ");
+        StorageError::InvalidConfig(summary)
+    })?;
+    prev_cfg.version = (cur_ver.max(0) as u64).saturating_add(1);
 
     let patch_json = format!(r#"{{"rollback_to_version":{rolled_from}}}"#);
     db_save_config(conn, prev_cfg, "rollback", actor, &patch_json)
@@ -1317,5 +1347,69 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn sqlite_validation_fallback_bumps_version_and_rollback_rejects_invalid_history() {
+        let conn_res = Connection::open_in_memory();
+        assert!(conn_res.is_ok());
+        let Ok(mut conn) = conn_res else {
+            return;
+        };
+        assert!(configure_and_migrate(&conn).is_ok());
+
+        // Seed valid v1.
+        let seeded = db_load_or_seed_config(&mut conn);
+        assert!(seeded.is_ok());
+
+        // Inject an invalid v2 row (dev_tolerance_pct = 999.0 violates [0.1..=25.0]).
+        let mut bad_cfg = RuntimeConfig {
+            version: 2,
+            ..RuntimeConfig::default()
+        };
+        bad_cfg.quality.dev_tolerance_pct = 999.0;
+        let bad_json_res = serde_json::to_string(&bad_cfg);
+        assert!(bad_json_res.is_ok());
+        let Ok(bad_json) = bad_json_res else {
+            return;
+        };
+        assert!(
+            conn.execute(
+                "INSERT INTO runtime_config (version, config_json, saved_at_unix) VALUES (2, ?1, 1796760000)",
+                params![bad_json],
+            )
+            .is_ok()
+        );
+
+        // Fallback MUST bump version above db max (v3) and persist it cleanly.
+        let loaded_res = db_load_or_seed_config(&mut conn);
+        assert!(loaded_res.is_ok());
+        let Ok(loaded) = loaded_res else {
+            return;
+        };
+        assert_eq!(loaded.version, 3);
+        assert!(loaded.validate().is_ok());
+
+        // Subsequent save succeeds (even if caller passes a lower/colliding version).
+        let mut next = loaded.clone();
+        next.version = 1;
+        next.quality.dev_tolerance_pct = 3.0;
+        let saved_res = db_save_config(&mut conn, next, "patch", "test", "{}");
+        assert!(saved_res.is_ok());
+        if let Ok(saved) = saved_res {
+            assert_eq!(saved.version, 4);
+        }
+
+        // Rolling back to invalid historical v2 MUST be rejected BEFORE persisting.
+        let rollback_bad = db_rollback_config(&mut conn, "test", Some(2));
+        assert!(
+            matches!(rollback_bad, Err(StorageError::InvalidConfig(_))),
+            "expected InvalidConfig error, got {rollback_bad:?}"
+        );
+
+        // Confirm DB max version stayed at 4 (invalid rollback did NOT persist).
+        let max_ver: Result<i64, _> =
+            conn.query_row("SELECT MAX(version) FROM runtime_config", [], |r| r.get(0));
+        assert_eq!(max_ver.ok(), Some(4));
     }
 }
