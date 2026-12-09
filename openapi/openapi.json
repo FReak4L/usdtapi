@@ -394,6 +394,24 @@
         }
       }
     },
+    "/api/v1/usdt/exchanges/{slug}": {
+      "get": {
+        "tags": ["USDT"],
+        "summary": "Deep per-exchange quote, EWMA trust score, validator flags, and connector health",
+        "parameters": [
+          { "name": "slug", "in": "path", "required": true, "schema": { "type": "string" } }
+        ],
+        "responses": {
+          "200": {
+            "description": "Single exchange quote & health telemetry",
+            "content": { "application/json": { "schema": { "type": "object" } } }
+          },
+          "304": { "description": "Not Modified" },
+          "404": { "$ref": "#/components/responses/ProblemError" },
+          "503": { "$ref": "#/components/responses/ProblemError" }
+        }
+      }
+    },
     "/api/v1/usdt/top": {
       "get": {
         "tags": ["USDT"],
@@ -427,6 +445,61 @@
           "429": { "$ref": "#/components/responses/ProblemError" },
           "500": { "$ref": "#/components/responses/ProblemError" },
           "503": { "$ref": "#/components/responses/ProblemError" }
+        }
+      }
+    },
+    "/api/v1/usdt/validators": {
+      "get": {
+        "tags": ["USDT"],
+        "summary": "Live per-validator telemetry across all 10 exchange validation stages",
+        "responses": {
+          "200": {
+            "description": "10-stage validator statistics and active thresholds",
+            "content": { "application/json": { "schema": { "type": "object" } } }
+          },
+          "304": { "description": "Not Modified" },
+          "503": { "$ref": "#/components/responses/ProblemError" }
+        }
+      }
+    },
+    "/api/v1/usdt/arbitrage": {
+      "get": {
+        "tags": ["USDT"],
+        "summary": "Live net-of-fee cross-exchange USDT/IRT arbitrage opportunities",
+        "parameters": [
+          { "name": "min_bps", "in": "query", "schema": { "type": "number", "minimum": -500, "maximum": 5000, "default": 0 } },
+          { "name": "fee_bps", "in": "query", "schema": { "type": "number", "minimum": 0, "maximum": 500, "default": 35 } }
+        ],
+        "responses": {
+          "200": {
+            "description": "Sorted net-of-fee cross-exchange arbitrage opportunities",
+            "content": { "application/json": { "schema": { "type": "object" } } }
+          },
+          "304": { "description": "Not Modified" },
+          "400": { "$ref": "#/components/responses/ProblemError" },
+          "503": { "$ref": "#/components/responses/ProblemError" }
+        }
+      }
+    },
+    "/api/v1/assets": {
+      "get": {
+        "tags": ["Markets"],
+        "summary": "Unified searchable catalog across all 108+ assets with unit conversion and sparse fieldsets",
+        "parameters": [
+          { "name": "category", "in": "query", "schema": { "type": "string" } },
+          { "name": "q", "in": "query", "schema": { "type": "string" } },
+          { "name": "unit", "in": "query", "schema": { "type": "string", "enum": ["toman", "rial", "usd"] } },
+          { "name": "fields", "in": "query", "schema": { "type": "string" } },
+          { "name": "limit", "in": "query", "schema": { "type": "integer", "minimum": 1, "maximum": 200, "default": 100 } },
+          { "name": "offset", "in": "query", "schema": { "type": "integer", "minimum": 0, "default": 0 } }
+        ],
+        "responses": {
+          "200": {
+            "description": "Filtered unified asset catalog",
+            "content": { "application/json": { "schema": { "type": "object" } } }
+          },
+          "304": { "description": "Not Modified" },
+          "400": { "$ref": "#/components/responses/ProblemError" }
         }
       }
     },
@@ -490,6 +563,26 @@
         }
       }
     },
+    "/api/v1/markets/{category}/{symbol}": {
+      "get": {
+        "tags": ["Markets"],
+        "summary": "Single-asset fast lookup by category and symbol with domain-scoped Weak ETag",
+        "parameters": [
+          { "name": "category", "in": "path", "required": true, "schema": { "type": "string", "enum": ["stablecoin", "crypto", "gold", "coin", "fiat"] } },
+          { "name": "symbol", "in": "path", "required": true, "schema": { "type": "string" } },
+          { "name": "unit", "in": "query", "schema": { "type": "string", "enum": ["toman", "rial", "usd"] } }
+        ],
+        "responses": {
+          "200": {
+            "description": "Single asset quote",
+            "content": { "application/json": { "schema": { "type": "object" } } }
+          },
+          "304": { "description": "Not Modified" },
+          "400": { "$ref": "#/components/responses/ProblemError" },
+          "404": { "$ref": "#/components/responses/ProblemError" }
+        }
+      }
+    },
     "/api/v1/convert": {
       "get": {
         "tags": ["Tools"],
@@ -509,6 +602,24 @@
           "429": { "$ref": "#/components/responses/ProblemError" },
           "500": { "$ref": "#/components/responses/ProblemError" },
           "503": { "$ref": "#/components/responses/ProblemError" }
+        }
+      }
+    },
+    "/api/v1/convert/batch": {
+      "post": {
+        "tags": ["Tools"],
+        "summary": "Atomic batch conversion (up to 50 items) evaluated against a single market snapshot",
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "type": "object" } } }
+        },
+        "responses": {
+          "200": {
+            "description": "Atomic batch conversion outcomes with quote expiration",
+            "content": { "application/json": { "schema": { "type": "object" } } }
+          },
+          "400": { "$ref": "#/components/responses/ProblemError" },
+          "413": { "$ref": "#/components/responses/ProblemError" }
         }
       }
     },
