@@ -1,0 +1,552 @@
+//! Core domain models with exact integer money math (`i64` Toman/Rial and
+//! scaled micro-USD) and strongly typed market snapshots.
+
+use serde::{Deserialize, Serialize};
+use std::fmt;
+
+/// Identifier for built-in, compile-time allowlisted upstream sources.
+///
+/// Arbitrary runtime URLs are intentionally forbidden to eliminate SSRF.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceId {
+    Nobitex,
+    Wallex,
+    Bitpin,
+    Ompfinex,
+    TgjuUsdt,
+    TgjuMarket,
+    BinanceVision,
+}
+
+impl SourceId {
+    /// All built-in source IDs in deterministic display order.
+    pub const ALL: [Self; 7] = [
+        Self::Nobitex,
+        Self::Wallex,
+        Self::Bitpin,
+        Self::Ompfinex,
+        Self::TgjuUsdt,
+        Self::TgjuMarket,
+        Self::BinanceVision,
+    ];
+
+    /// Machine-readable string identifier.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Nobitex => "nobitex",
+            Self::Wallex => "wallex",
+            Self::Bitpin => "bitpin",
+            Self::Ompfinex => "ompfinex",
+            Self::TgjuUsdt => "tgju_usdt",
+            Self::TgjuMarket => "tgju_market",
+            Self::BinanceVision => "binance_vision",
+        }
+    }
+
+    /// Parse a source ID from a URL path segment or config key.
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "nobitex" => Some(Self::Nobitex),
+            "wallex" => Some(Self::Wallex),
+            "bitpin" => Some(Self::Bitpin),
+            "ompfinex" => Some(Self::Ompfinex),
+            "tgju_usdt" => Some(Self::TgjuUsdt),
+            "tgju_market" => Some(Self::TgjuMarket),
+            "binance_vision" => Some(Self::BinanceVision),
+            _ => None,
+        }
+    }
+
+    /// Architectural tier for quorum prioritization and deduplication.
+    pub const fn tier(self) -> SourceTier {
+        match self {
+            Self::Nobitex | Self::Wallex | Self::Bitpin | Self::Ompfinex => SourceTier::Tier1Direct,
+            Self::TgjuUsdt => SourceTier::Tier2Aggregator,
+            Self::TgjuMarket | Self::BinanceVision => SourceTier::MarketFeed,
+        }
+    }
+
+    /// Whether this source contributes USDT/IRT exchange quotes.
+    pub const fn is_usdt_source(self) -> bool {
+        matches!(
+            self,
+            Self::Nobitex | Self::Wallex | Self::Bitpin | Self::Ompfinex | Self::TgjuUsdt
+        )
+    }
+}
+
+impl fmt::Display for SourceId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Source reliability tier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceTier {
+    Tier1Direct,
+    Tier2Aggregator,
+    MarketFeed,
+}
+
+/// Raw quote collected from a single upstream connector before quality filtering.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RawExchangeQuote {
+    /// Canonical lowercase exchange slug (`nobitex`, `wallex`, ...).
+    pub slug: String,
+    /// Human-readable display name (Persian or English).
+    pub name: String,
+    /// Source connector that produced this quote.
+    pub source: SourceId,
+    /// Source tier (`tier1_direct` vs `tier2_aggregator`).
+    pub tier: SourceTier,
+    /// Exchange sell price (= user BUY price) in Tomans (`i64`, 0 if missing).
+    pub ask_toman: i64,
+    /// Exchange buy price (= user SELL price) in Tomans (`i64`, 0 if missing).
+    pub bid_toman: i64,
+    /// 24h high in Tomans (optional).
+    pub high_toman: Option<i64>,
+    /// 24h low in Tomans (optional).
+    pub low_toman: Option<i64>,
+    /// 24h percentage change (optional).
+    pub change_24h_pct: Option<f64>,
+    /// Quote timestamp in Unix UTC seconds (`None` if upstream omitted time).
+    pub quoted_at_unix: Option<i64>,
+    /// Reference URL for this exchange quote.
+    pub url: String,
+}
+
+/// Non-fatal diagnostic flags attached to trusted quotes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuoteFlag {
+    UnitRescaledAsk,
+    UnitRescaledBid,
+    FutureSkewClamped,
+    Delayed,
+    BadBidDropped,
+    Allowlisted,
+}
+
+/// Machine-readable reason why an exchange quote was excluded from the trusted pool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ExclusionReason {
+    Blocked,
+    NoQuote,
+    Stale,
+    Outlier,
+}
+
+/// Validated, trusted exchange quote ready for public API responses.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TrustedExchange {
+    pub slug: String,
+    pub name: String,
+    pub source: SourceId,
+    pub tier: SourceTier,
+    pub ask_toman: i64,
+    pub ask_rial: i64,
+    pub bid_toman: Option<i64>,
+    pub bid_rial: Option<i64>,
+    pub spread_toman: Option<i64>,
+    pub spread_pct: Option<f64>,
+    pub high_toman: Option<i64>,
+    pub low_toman: Option<i64>,
+    pub change_24h_pct: Option<f64>,
+    /// Signed percentage deviation from the trusted median: `(ask - M) / M * 100`.
+    pub dev_pct: f64,
+    /// Symmetric logarithmic deviation in basis points: `10_000 * ln(ask / M)`.
+    pub log_dev_bps: f64,
+    /// Modified Z-score: `0.67448975 * (ask - M) / MAD`.
+    pub modified_z_score: f64,
+    /// Age of the quote in minutes relative to snapshot timestamp.
+    pub stale_minutes: i64,
+    pub quoted_at_utc: Option<String>,
+    pub quoted_at_jalali: Option<String>,
+    pub flags: Vec<QuoteFlag>,
+    pub url: String,
+}
+
+/// Transparent record of an excluded exchange quote.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExcludedExchange {
+    pub slug: String,
+    pub name: String,
+    pub source: SourceId,
+    pub raw_ask_toman: i64,
+    pub raw_bid_toman: i64,
+    pub reason: ExclusionReason,
+    pub detail: String,
+    pub stale_minutes: Option<i64>,
+    pub dev_pct: Option<f64>,
+    pub modified_z_score: Option<f64>,
+}
+
+/// Exchange whose `ask` passed quality checks but whose `bid` was rejected as corrupted.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BadBidExchange {
+    pub slug: String,
+    pub name: String,
+    pub source: SourceId,
+    pub ask_toman: i64,
+    pub raw_bid_toman: i64,
+    pub spread_pct: f64,
+    pub detail: String,
+}
+
+/// Quorum health tier computed by the quality engine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuorumTier {
+    /// Both Tier-1 direct and Tier-2 aggregator quotes contributed to quorum.
+    Full,
+    /// Quorum met via fresh Tier-1 direct Iranian exchanges (even if TGJU is stale/frozen).
+    Tier1Only,
+    /// Fewer than `min_trusted` healthy exchanges available.
+    Degraded,
+}
+
+impl QuorumTier {
+    pub const fn as_header_str(self) -> &'static str {
+        match self {
+            Self::Full => "ok",
+            Self::Tier1Only => "partial",
+            Self::Degraded => "degraded",
+        }
+    }
+}
+
+/// Aggregate statistical summary of the trusted USDT/IRT market.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UsdtStats {
+    pub quorum_ok: bool,
+    pub quorum_tier: QuorumTier,
+    pub volatile: bool,
+    pub trusted_count: usize,
+    pub tier1_count: usize,
+    pub tier2_count: usize,
+    pub excluded_count: usize,
+    pub bad_bid_count: usize,
+    pub delayed_count: usize,
+    pub min_trusted_required: usize,
+    pub median_toman: i64,
+    pub median_rial: i64,
+    pub avg_toman: i64,
+    pub min_ask_toman: i64,
+    pub max_ask_toman: i64,
+    /// Lowest exchange `ask` = cheapest price for a user to BUY USDT.
+    pub best_buy_toman: i64,
+    pub best_buy_exchange: String,
+    /// Highest valid exchange `bid` = best price for a user to SELL USDT.
+    pub best_sell_toman: Option<i64>,
+    pub best_sell_exchange: Option<String>,
+    /// Market spread between `best_buy` and `best_sell` (`best_buy - best_sell`).
+    pub spread_toman: Option<i64>,
+    pub spread_pct: Option<f64>,
+    /// Median Absolute Deviation in percent of median.
+    pub mad_pct: f64,
+    /// Effective outlier acceptance band in percent after floor & ceiling clamping.
+    pub band_pct: f64,
+    /// Root-mean-square logarithmic price dispersion across trusted quotes in basis points.
+    pub log_dispersion_bps: f64,
+}
+
+/// Complete filtered USDT market snapshot.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UsdtSnapshot {
+    pub fetched_at_unix: i64,
+    pub fetched_at_utc: String,
+    pub fetched_at_jalali: String,
+    pub stats: UsdtStats,
+    pub trusted: Vec<TrustedExchange>,
+    pub excluded: Vec<ExcludedExchange>,
+    pub bad_bids: Vec<BadBidExchange>,
+}
+
+/// Single cryptocurrency market item (USD from Binance Vision + IRT via USDT median).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CryptoAsset {
+    pub symbol: String,
+    pub name: String,
+    pub name_fa: String,
+    /// Exact micro-USD (`usd * 1_000_000`) to avoid binary float accumulation drift.
+    pub price_micro_usd: i64,
+    pub price_usd: f64,
+    pub price_toman: i64,
+    pub price_rial: i64,
+    pub change_24h_pct: f64,
+    pub high_24h_usd: f64,
+    pub low_24h_usd: f64,
+}
+
+/// Gold, coin, or fiat currency asset from `call.tgju.org/ajax.json`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TgjuAsset {
+    pub key: String,
+    pub symbol: String,
+    pub name_en: String,
+    pub name_fa: String,
+    pub category: AssetCategory,
+    /// Exact Toman integer price (for Iranian assets) or micro-USD for global gold `ons`.
+    pub price_toman: Option<i64>,
+    pub price_rial: Option<i64>,
+    pub price_usd: Option<f64>,
+    pub change_val: i64,
+    pub change_pct: f64,
+    pub updated_time: String,
+}
+
+/// Asset classification for market endpoints and converter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssetCategory {
+    Gold,
+    Fiat,
+}
+
+/// Data freshness indicator surfaced in API metadata and `X-Data-Freshness`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DataFreshness {
+    Fresh,
+    Stale,
+    Degraded,
+}
+
+impl DataFreshness {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Fresh => "fresh",
+            Self::Stale => "stale",
+            Self::Degraded => "degraded",
+        }
+    }
+}
+
+/// Runtime health status for a single upstream source connector.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SourceHealth {
+    pub id: SourceId,
+    pub tier: SourceTier,
+    pub enabled: bool,
+    pub poll_interval_sec: u64,
+    pub timeout_ms: u64,
+    pub circuit_state: CircuitState,
+    pub consecutive_failures: u32,
+    pub last_success_unix: Option<i64>,
+    pub last_success_utc: Option<String>,
+    pub last_error: Option<String>,
+    pub last_latency_ms: Option<u64>,
+    pub last_quote_count: usize,
+    pub etag_hits: u64,
+    pub next_retry_unix: Option<i64>,
+}
+
+/// Per-source circuit breaker state machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CircuitState {
+    Closed,
+    Open,
+    HalfOpen,
+}
+
+/// Immutable unified market snapshot published via `tokio::sync::watch`.
+///
+/// Public HTTP handlers read `Arc<MarketSnapshot>` in O(1) without ever
+/// blocking on upstream network I/O or SQLite locks.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MarketSnapshot {
+    pub version: u64,
+    pub fetched_at_unix: i64,
+    pub fetched_at_utc: String,
+    pub fetched_at_jalali: String,
+    pub usdt: Option<UsdtSnapshot>,
+    pub crypto: Vec<CryptoAsset>,
+    pub gold: Vec<TgjuAsset>,
+    pub fiat: Vec<TgjuAsset>,
+    pub sources: Vec<SourceHealth>,
+}
+
+impl MarketSnapshot {
+    /// Initial empty snapshot before the first successful poll completes.
+    pub fn empty(now_unix: i64) -> Self {
+        Self {
+            version: 0,
+            fetched_at_unix: now_unix,
+            fetched_at_utc: crate::jalali::format_rfc3339_utc(now_unix),
+            fetched_at_jalali: crate::jalali::format_jalali_tehran(now_unix),
+            usdt: None,
+            crypto: Vec::new(),
+            gold: Vec::new(),
+            fiat: Vec::new(),
+            sources: Vec::new(),
+        }
+    }
+
+    /// Compute current data freshness given `now_unix` and stale threshold seconds.
+    pub fn freshness(&self, now_unix: i64, max_fresh_age_sec: i64) -> DataFreshness {
+        let Some(ref usdt) = self.usdt else {
+            return DataFreshness::Degraded;
+        };
+        if !usdt.stats.quorum_ok {
+            return DataFreshness::Degraded;
+        }
+        let age = now_unix.saturating_sub(usdt.fetched_at_unix);
+        if age > max_fresh_age_sec {
+            DataFreshness::Stale
+        } else {
+            DataFreshness::Fresh
+        }
+    }
+
+    /// Deterministic strong `ETag` derived from snapshot version and USDT median/count.
+    pub fn etag(&self) -> String {
+        let (median, count, ts) = self
+            .usdt
+            .as_ref()
+            .map_or((0, 0, self.fetched_at_unix), |u| {
+                (
+                    u.stats.median_toman,
+                    u.stats.trusted_count,
+                    u.fetched_at_unix,
+                )
+            });
+        format!("\"v{}-{}-{}-{}\"", self.version, ts, median, count)
+    }
+}
+
+/// Daily OHLC + average rollup stored in SQLite.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DailyRollup {
+    pub day_gregorian: String,
+    pub day_jalali: String,
+    pub open_toman: i64,
+    pub high_toman: i64,
+    pub low_toman: i64,
+    pub close_toman: i64,
+    pub avg_toman: i64,
+    pub sample_count: i64,
+}
+
+/// Intraday price sample stored in SQLite.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PriceSample {
+    pub ts_unix: i64,
+    pub ts_utc: String,
+    pub ts_jalali: String,
+    pub median_toman: i64,
+    pub best_buy_toman: i64,
+    pub best_sell_toman: Option<i64>,
+    pub trusted_count: i64,
+    pub mad_pct: f64,
+}
+
+/// Parse a decimal USD string (e.g. `"47258.84000000"`) into exact micro-USD (`i64`)
+/// without intermediate floating-point inaccuracy.
+pub fn parse_micro_usd(raw: &str) -> Option<i64> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let (neg, body) = match s.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, s.strip_prefix('+').unwrap_or(s)),
+    };
+    let mut parts = body.split('.');
+    let whole_str = parts.next()?;
+    let frac_str = parts.next().unwrap_or("");
+    if parts.next().is_some() {
+        return None;
+    }
+
+    let whole: i64 = if whole_str.is_empty() {
+        0
+    } else {
+        whole_str.parse().ok()?
+    };
+
+    let mut frac_micro: i64 = 0;
+    let mut scale: i64 = 100_000;
+    for b in frac_str.bytes().take(6) {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        frac_micro += i64::from(b - b'0') * scale;
+        scale /= 10;
+    }
+    // Half-up rounding on 7th decimal digit if present
+    if let Some(&seventh) = frac_str.as_bytes().get(6)
+        && seventh.is_ascii_digit()
+        && seventh >= b'5'
+    {
+        frac_micro += 1;
+    }
+
+    let total = whole.checked_mul(1_000_000)?.checked_add(frac_micro)?;
+    Some(if neg { -total } else { total })
+}
+
+/// Parse a numeric price string (may contain commas or decimal `.00`) in Rials into exact Toman `i64`
+/// using integer division with half-up rounding (`(rial + 5) / 10`).
+pub fn parse_rial_str_to_toman(raw: &str) -> Option<i64> {
+    let rial = parse_whole_int_str(raw)?;
+    if rial <= 0 {
+        return None;
+    }
+    Some((rial + 5) / 10)
+}
+
+/// Parse a numeric Toman string (may contain commas, Persian digits, or `.0000` suffix) into exact `i64`.
+pub fn parse_whole_int_str(raw: &str) -> Option<i64> {
+    let en = crate::jalali::to_ascii_digits(raw);
+    let cleaned: String = en
+        .trim()
+        .chars()
+        .filter(|c| *c != ',' && *c != '_' && !c.is_whitespace())
+        .collect();
+    if cleaned.is_empty() {
+        return None;
+    }
+    let integer_part = cleaned.split('.').next().unwrap_or("");
+    if integer_part.is_empty() {
+        return None;
+    }
+    let val: i64 = integer_part.parse().ok()?;
+    // Half-up rounding if fractional digit >= 5
+    if let Some(frac) = cleaned.split('.').nth(1)
+        && let Some(&first) = frac.as_bytes().first()
+        && first.is_ascii_digit()
+        && first >= b'5'
+    {
+        return val.checked_add(1);
+    }
+    Some(val)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn micro_usd_parsing_is_exact() {
+        assert_eq!(parse_micro_usd("47258.84000000"), Some(47_258_840_000));
+        assert_eq!(parse_micro_usd("1.0000005"), Some(1_000_001));
+        assert_eq!(parse_micro_usd("0.123456"), Some(123_456));
+        assert_eq!(parse_micro_usd("bad"), None);
+    }
+
+    #[test]
+    fn rial_to_toman_rounds_half_up() {
+        assert_eq!(parse_rial_str_to_toman("2976580"), Some(297_658));
+        assert_eq!(parse_rial_str_to_toman("2,985,400"), Some(298_540));
+        assert_eq!(parse_rial_str_to_toman("2976585"), Some(297_659));
+        assert_eq!(
+            parse_whole_int_str("299066.0000000000000000"),
+            Some(299_066)
+        );
+    }
+}
