@@ -1,4 +1,4 @@
-# API Cookbook & Endpoint Reference (`v0.3.0`)
+# API Cookbook & Endpoint Reference (`v0.3.1`)
 
 Interactive **OpenAPI 3.1.0** UI is served live at `GET /docs` and the machine-readable schema at `GET /openapi.json`.
 Every HTTP response carries `X-API-Version: 1` and `X-Request-Id`. Public market endpoints also emit domain-scoped Weak `ETag`, `Cache-Control`, `Age`, `X-Data-Freshness`, and `X-Source-Status` headers.
@@ -28,14 +28,14 @@ curl -s "http://127.0.0.1:8080/api/v1/usdt/excluded"
 # Live 10-stage validator pipeline report (V1..V10 pass/flag/exclude counts)
 curl -s "http://127.0.0.1:8080/api/v1/usdt/validators"
 
-# Live net-of-fee cross-exchange arbitrage scanner (supports ?fee_bps=35&min_net_bps=15)
-curl -s "http://127.0.0.1:8080/api/v1/usdt/arbitrage?fee_bps=35&min_net_bps=15"
+# Live net-of-fee cross-exchange arbitrage scanner (supports ?fee_bps=35&min_bps=15)
+curl -s "http://127.0.0.1:8080/api/v1/usdt/arbitrage?fee_bps=35&min_bps=15"
 ```
 
-## 2. Unified Asset Catalog & Multi-Market Endpoints (108+ Live Assets)
+## 2. Unified Asset Catalog & Multi-Market Endpoints (109 Built-In Live Assets)
 
 ```bash
-# Unified searchable asset catalog (?category=usdt|crypto|gold|fiat, ?q=, ?unit=toman|rial|usd, ?fields=)
+# Unified searchable asset catalog (?category=stablecoin|crypto|gold|coin|fiat, ?q=, ?unit=toman|rial|usd, ?fields=)
 curl -s "http://127.0.0.1:8080/api/v1/assets?category=gold&q=geram&unit=toman"
 curl -s "http://127.0.0.1:8080/api/v1/assets?category=fiat&fields=symbol,name_en,price_toman,unit_multiplier"
 
@@ -69,7 +69,7 @@ curl -s "http://127.0.0.1:8080/api/v1/history/daily?from=2026-12-01&to=2026-12-0
 curl -s "http://127.0.0.1:8080/api/v1/history/samples?day=2026-12-09&limit=50&format=csv"
 
 # Smart Server-Sent Events (SSE) with event filter, min delta bps threshold & Last-Event-ID replay
-curl -N "http://127.0.0.1:8080/api/v1/stream?events=usdt_tick,snapshot&min_delta_bps=10"
+curl -N "http://127.0.0.1:8080/api/v1/stream?events=market_update,snapshot&min_delta_bps=10"
 curl -N -H "Last-Event-ID: 42" "http://127.0.0.1:8080/api/v1/stream"
 ```
 

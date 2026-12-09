@@ -73,15 +73,15 @@
 
 ## Overview
 
-`usdtapi` is a single-binary, zero-`unsafe` Rust HTTP/2 + Server-Sent Events (SSE) service that aggregates real-time **USDT/IRT** quotes across **11 Tier-1 direct Iranian exchanges** (6 L2 orderbooks + 5 OTC brokers) and **Tier-2 TGJU enrichment**, alongside **109 live assets** spanning global cryptocurrencies, Iranian gold/coins/bubbles, and global fiat currencies.
+`usdtapi` is a single-binary, zero-`unsafe` Rust HTTP/2 + Server-Sent Events (SSE) service that aggregates real-time **USDT/IRT** quotes across **11 Tier-1 direct Iranian exchanges** (**7 L2 orderbooks + 4 OTC brokers**) and **Tier-2 TGJU enrichment**, alongside **109 built-in live assets** spanning global cryptocurrencies, Iranian gold/coins/bubbles, and global fiat currencies.
 
-Designed for low-RAM production servers and mission-critical financial consumers, `usdtapi` combines:
+Designed for low-RAM production servers, isolated serverless runtimes, and WASM-ready core embedding, `usdtapi` combines:
 
-- **10-stage composable validator & net-of-fee arbitrage engine** (`v1_blocklist` through `v10_trust_and_arb`) with liquidity-weighted MAD outlier filtering, flash-volatility guards, frozen-quote detection, and EWMA trust scoring.
+- **10-stage composable validator & net-of-fee arbitrage engine** (`v1_blocklist` through `v10_trust_and_arb`) with liquidity-weighted MAD outlier filtering, flash-volatility guards, frozen-quote & tick-velocity detection, quorum-drift guard, and EWMA trust scoring.
 - **Exact integer money math** (`i64` Toman/Rial, micro-USD `10^-6`, micro-Toman `10^-6`, widened `i128` cross-conversion) with zero IEEE-754 rounding drift.
-- **Standards-first API surface**: **OpenAPI 3.1.0** (`/docs` Scalar UI & `/openapi.json`), **RFC 9457 Problem Details**, domain-scoped Weak `ETag`/`304`, **IETF `RateLimit` headers**, **RFC 4180 formula-safe CSV**, **Smart SSE** (`Last-Event-ID` replay + delta thresholds), and **Prometheus `0.0.4`** logarithmic latency histograms.
+- **Standards-first API surface (34 routes)**: **OpenAPI 3.1.0** (`/docs` Scalar UI & `/openapi.json`, live-response contract tested), **18 RFC 9457 Problem Details** error codes, domain-scoped Weak `ETag`/`304`, **IETF `RateLimit` headers**, **RFC 4180 formula-safe CSV**, **Smart SSE** (`Last-Event-ID` replay + delta thresholds), and **Prometheus `0.0.4`** logarithmic latency histograms.
 - **Hot-reloadable Runtime Configuration** persisted in embedded SQLite WAL with compile-time hard safety bounds, `?dry_run=true`, atomic rollback, and an immutable audit log.
-- **Fail-closed security & signed webhooks**: constant-time pre-extractor Bearer auth, failed-auth IP lockout, WHATWG + connect-time DNS anti-SSRF protection, and pure-Rust **RFC 2104 HMAC-SHA256** webhook signatures.
+- **Fail-closed security & signed webhooks**: constant-time pre-extractor Bearer auth, CIDR-aware `USDTAPI_TRUSTED_PROXIES`, failed-auth IP lockout (including `/metrics`), WHATWG + connect-time DNS anti-SSRF protection, and pure-Rust **RFC 2104 HMAC-SHA256** webhook signatures.
 
 ---
 
@@ -89,33 +89,34 @@ Designed for low-RAM production servers and mission-critical financial consumers
 
 | Domain | Coverage | Sourcing & Precision Details |
 |---|---|---|
-| **Tier-1 Direct Orderbooks (6)** | `Nobitex`, `Wallex`, `Bitpin`, `OMPFinex`, `Tabdeal`, `Exir` | Liquidity weight `100`; native L2 orderbook / ticker parsers; inverted book & IRR/IRT unit guards |
-| **Tier-1 Direct OTC/Brokers (5)** | `Bit24 Pro`, `TetherLand`, `AbanTether`, `OK-EX`, `Sarmayex` | Liquidity weight `40`; independent circuit breakers & per-source min-poll rate floors |
-| **Tier-2 Aggregator (1)** | `TGJU USDT (#assets1)` | Liquidity weight `25`; zero-regex $O(N)$ streaming HTML scanner; deduplicated by freshest canonical slug |
+| **Tier-1 Direct Orderbooks (7)** | `Nobitex`, `Wallex`, `Bitpin`, `OMPFinex`, `Tabdeal`, `Exir`, `Bit24 Pro` | Liquidity weight `100`; native L2 orderbook / ticker parsers; inverted book & IRR/IRT unit guards |
+| **Tier-1 Direct OTC/Brokers (4)** | `TetherLand`, `AbanTether`, `OK-EX`, `Sarmayex` | Liquidity weight `40`; independent circuit breakers & per-source min-poll rate floors |
+| **Tier-2 Aggregator (1)** | `TGJU USDT (#assets1)` | Liquidity weight `25`; zero-regex $O(N)$ streaming HTML scanner; deduplicated preferring fresh Tier-1 direct quotes |
 | **Cryptocurrencies (41)** | `BTC`, `ETH`, `SOL`, `TON`, `XRP`, `BNB`, `TRX`, `DOGE`, `ADA`, `AVAX`, + 31 more | `data-api.binance.vision` (2×20 gzip batches, `BREAK`/stale ticker filter) + zero-cost `TON` piggyback; exact micro-USD (`1e-6`) |
 | **Gold, Coins & Bubbles (31)** | `GERAM18`, `GERAM24`, `MESGHAL`, `SEKKEH`, `BAHAR`, `NIM`, `ROB`, `GERAMI`, `ONS`, `SILVER`, + 5 bubble indices | `call.tgju.org/ajax.json` with conditional `If-None-Match` -> `HTTP 304 Not Modified` |
 | **Fiat Currencies (36)** | `USD`, `EUR`, `GBP`, `AED`, `TRY`, `CNY`, `JPY`, `CHF`, `CAD`, `AUD`, `SAR`, `IQD`, `KRW`, + 23 more | Exact `unit_multiplier` handling (`JPY ÷ 1000`, `IQD`/`AMD`/`KRW ÷ 10`) with `price_micro_toman` precision |
-| **Quality & Arbitrage Engine** | **10 Composable Stages (`v1`..`v10`)** | Pre-filtered staleness, 10x unit rescale, 12-tick `QualityMemory` frozen/velocity guards, liquidity-weighted MAD + $\ln(P_i/M)$, book integrity, net-of-fee arbitrage |
-| **Multi-Asset Alerts & Webhooks** | `USDT`, Crypto, Gold/Coins, Fiat & Custom Assets | Zero-write RAM watermark pre-filter, atomic SQLite one-shot/cooldown triggers, pure-Rust **HMAC-SHA256**, 3-attempt `5xx` retry, connect-time anti-SSRF |
+| **Quality & Arbitrage Engine** | **10 Composable Stages (`v1`..`v10`)** | Pre-filtered staleness, 10x unit rescale, 12-tick `QualityMemory` frozen/velocity guards, liquidity-weighted MAD + $\ln(P_i/M)$, book integrity, quorum-drift guard, net-of-fee arbitrage |
+| **Multi-Asset Alerts & Webhooks** | `USDT`, Crypto, Gold/Coins, Fiat & Custom Assets | Zero-write RAM watermark pre-filter, atomic SQLite one-shot/cooldown triggers, pure-Rust **HMAC-SHA256**, 3-attempt transient retry, connect-time anti-SSRF |
 
-### Verified Production Footprint (`v0.3.0`)
+### Verified Production Footprint (`v0.3.1`)
 
-Measured directly on the stripped `--release --locked` Linux `x86_64` binary with all **14/14 live upstream feeds** active, **109 live assets** indexed, embedded SQLite WAL, and Axum HTTP/2 + SSE serving:
+Measured directly on the stripped `--release --locked` Linux `x86_64` binary with all **14/14 live upstream feeds** active, **109/109 live assets** indexed, embedded SQLite WAL, and Axum HTTP/2 + SSE serving:
 
 | Metric | Measured Value |
 |---|---|
-| **Direct Rust Dependencies** | **12 crates** (zero OpenSSL, zero CMake, zero regex/chrono/utoipa bloat) |
-| **Stripped Release Binary** | **7.9 MiB** (`8,280,840 bytes`, includes bundled SQLite + `rustls`) |
-| **Live Memory Footprint (RSS)** | **14.3 – 14.6 MiB** (all 14 live feeds + 109 assets + SQLite WAL) |
+| **Direct Rust Dependencies** | **12 crates** full server (**4 crates** core-only via `--no-default-features`; zero OpenSSL, zero CMake, zero regex/chrono/utoipa bloat) |
+| **Stripped Release Binary** | **8.0 MiB** (`8,353,800 bytes`, includes bundled SQLite + `rustls`) |
+| **Live Memory Footprint (`VmRSS`)** | **14.2 – 14.3 MiB** (`14,528 – 14,656 KiB` with all 14 live feeds + 109 assets + SQLite WAL) |
 | **HTTP Snapshot Read Complexity** | **$O(1)$ lock-free** (`tokio::sync::watch<Arc<MarketSnapshot>>`, zero upstream I/O on request path) |
-| **Static & Supply-Chain Audit** | `0` Clippy warnings, `0` CVEs (`osv-scanner`), `0` leaks (`gitleaks`), `0` findings (`cargo-deny`, `opengrep`, `ast-grep`, `actionlint`) |
-| **Automated Test Suite** | **65/65 tests passing** (unit, HTTP integration, OpenAPI 3.1 contract parity, adversarial security) |
+| **API & Error Contract** | **34** live-contract-tested routes · **18** exhaustive RFC 9457 error codes (`application/problem+json`) |
+| **Static & Supply-Chain Audit** | `0` Clippy warnings (`--all-targets` & `--no-default-features`), `0` CVEs (`osv-scanner`), `0` leaks (`gitleaks`), `0` findings (`cargo-deny` across all 3 lockfiles) |
+| **Automated Test Suite** | **125/125 tests passing** (`103` root Rust [incl. `54` core-only `--no-default-features`], `5` AWS Lambda, `5` Vercel Rust, `12` Python Market Board) |
 
 ---
 
 ## Visual Showcase
 
-Every visual below uses live `v0.3.0` telemetry (`14/14` live upstreams, `109` live assets, secrets redacted).
+Every visual below uses live `v0.3.x` telemetry (`14/14` live upstreams, `109` live assets, secrets redacted).
 
 ![Live USDT Market Summary](./docs/assets/screenshots/02-usdt-live-price.png)
 
@@ -140,7 +141,7 @@ Every visual below uses live `v0.3.0` telemetry (`14/14` live upstreams, `109` l
 #### Smart SSE Stream &amp; Pure-Rust HMAC-SHA256 Signed Alerts
 ![Smart SSE and HMAC Alerts](./docs/assets/screenshots/07-sse-and-hmac-alerts.png)
 
-#### Live Operations Health, Latency &amp; Footprint (`14/14` Sources · `7.9 MB` Binary)
+#### Live Operations Health, Latency &amp; Footprint (`14/14` Sources · `8.0 MiB` Binary)
 ![Operations Health and Footprint](./docs/assets/screenshots/08-ops-health-and-footprint.png)
 
 </details>
@@ -149,7 +150,7 @@ Every visual below uses live `v0.3.0` telemetry (`14/14` live upstreams, `109` l
 
 ## Architecture
 
-![usdtapi v0.3.0 Minimal Architecture](./docs/assets/screenshots/09-architecture-minimal.png)
+![usdtapi v0.3.1 Minimal Architecture](./docs/assets/screenshots/09-architecture-minimal.png)
 
 <details>
 <summary><strong>View Mermaid Text Diagram</strong></summary>
@@ -157,8 +158,8 @@ Every visual below uses live `v0.3.0` telemetry (`14/14` live upstreams, `109` l
 ```mermaid
 flowchart LR
     subgraph Upstreams["14 Live Upstreams (Declarative SOURCE_SPECS)"]
-        OB["6 Tier-1 Orderbooks<br/>Nobitex · Wallex · Bitpin<br/>OMPFinex · Tabdeal · Exir"]
-        OTC["5 Tier-1 OTC Brokers<br/>Bit24 · TetherLand · AbanTether<br/>OK-EX · Sarmayex"]
+        OB["7 Tier-1 Orderbooks<br/>Nobitex · Wallex · Bitpin · OMPFinex<br/>Tabdeal · Exir · Bit24 Pro"]
+        OTC["4 Tier-1 OTC Brokers<br/>TetherLand · AbanTether<br/>OK-EX · Sarmayex"]
         MK["Tier-2 & Markets<br/>TGJU HTML · TGJU Ajax 304<br/>Binance Vision (2x20 Gzip)"]
     end
 
@@ -197,10 +198,16 @@ export USDTAPI_WEBHOOK_SECRET="$(openssl rand -hex 32)"
 cargo run --release --locked
 ```
 
-### Production & Serverless Deployment (Fly.io, Cloud Run, AWS Lambda, Vercel, Docker & `systemd`)
+### Production, Serverless & Core-Only Library Mode
 
 - **Always-on VPS, Docker, `systemd` & Fly.io:** See [`docs/DEPLOYMENT.md`](./docs/DEPLOYMENT.md) (`~$2.09/mo` Fly.io profile, Caddy/Nginx SSE, SQLite backups, Prometheus alerts).
-- **Isolated Serverless Adapters (`serverless/`):** Zero-bloat standalone packages for **[Google Cloud Run](./serverless/cloud-run/README.md)** (`0` LOC Rust, 80-concurrency SSE), **[AWS Lambda](./serverless/aws-lambda/README.md)** (`lambda_http 1.3.2`, Function URLs), and **[Vercel Rust](./serverless/vercel/README.md)** (`vercel_runtime 2.4.1`, Fluid Compute) — see [`serverless/README.md`](./serverless/README.md).
+- **Isolated Serverless Adapters (`serverless/`):** Standalone packages with **zero serverless crates added to the root `Cargo.toml`/`Cargo.lock`** — **[Google Cloud Run](./serverless/cloud-run/README.md)** (`0` LOC Rust, stock `8.0 MiB` binary, native 60-min SSE), **[AWS Lambda](./serverless/aws-lambda/README.md)** (`lambda_http 1.3.2`, `arm64` Function URLs), and **[Vercel Rust](./serverless/vercel/README.md)** (`vercel_runtime 2.4.1`, Fluid Compute). See [`serverless/README.md`](./serverless/README.md).
+- **4-Crate Core-Only Library (`--no-default-features`):** Embed the pure-Rust domain models, V1–V10 consensus quality engine, 109-asset catalog, exact converter, and Jalali calendar without `axum`, `tokio`, `reqwest`, or `rusqlite` (WASM-ready):
+
+```bash
+cargo check --locked --no-default-features --lib
+cargo test  --locked --no-default-features --lib
+```
 
 ### Verify Your Running Instance
 
@@ -230,7 +237,7 @@ Every response includes `X-API-Version: 1` and `X-Request-Id`. All **34 routes**
 | **USDT** | `GET /api/v1/usdt/top` | Public | Top `N` cheapest buys (lowest ask) & highest sells (highest bid) |
 | **USDT** | `GET /api/v1/usdt/excluded` | Public | Full transparency into rejected quotes, bad bids & active MAD bands |
 | **USDT** | `GET /api/v1/usdt/validators` | Public | Live 10-stage validator pipeline breakdown (`v1_blocklist`..`v10_trust_and_arb`) |
-| **USDT** | `GET /api/v1/usdt/arbitrage` | Public | Live net-of-fee cross-exchange arbitrage scanner (`?fee_bps=`, `?min_net_bps=`) |
+| **USDT** | `GET /api/v1/usdt/arbitrage` | Public | Live net-of-fee cross-exchange arbitrage scanner (`?fee_bps=`, `?min_bps=`) |
 | **Assets & Markets** | `GET /api/v1/assets` | Public | Unified 109-asset catalog (`?category=`, `?q=`, `?unit=toman\|rial\|usd`, `?fields=`) |
 | **Assets & Markets** | `GET /api/v1/markets` | Public | Full multi-market dashboard (USDT + 41 crypto + 31 gold/coin + 36 fiat) |
 | **Assets & Markets** | `GET /api/v1/markets/{crypto\|gold\|fiat}` | Public | Domain-scoped category endpoints with independent `ETag` versions |
@@ -254,10 +261,10 @@ Every response includes `X-API-Version: 1` and `X-Request-Id`. All **34 routes**
 
 ## Configuration & Security Posture
 
-- **Two-Tier Config Separation:** Network bind address (`127.0.0.1:8080` default), secrets, trusted proxies, and optional upstream proxy are immutable startup environment variables (`.env.example`); operational polling, 10-stage validator thresholds, asset watchlists, storage retention, and rate limits are hot-reloadable via `/api/v1/admin/config` within compile-time hard bounds.
-- **Fail-Closed Pre-Auth Middleware:** `/api/v1/admin/*` and `/api/v1/alerts*` return `403 ADMIN_API_DISABLED` when `USDTAPI_ADMIN_API_KEY` is unset or `< 32` bytes. Constant-time Bearer verification (`subtle::ConstantTimeEq`) and per-IP failed-auth lockout execute **before** request body/query extractors run.
-- **Anti-SSRF & Signed Webhooks:** Outbound alert webhooks require `https://` on port `443`, enforce WHATWG URL canonicalization blocking private/loopback/link-local/NAT64/IPv6-mapped ranges, re-validate resolved IPs at TCP connect time (`SsrfSafeDnsResolver`) to defeat DNS rebinding, and sign `"{timestamp}.{body}"` with pure-Rust **HMAC-SHA256** (`X-UsdtApi-Signature-256`, `X-UsdtApi-Timestamp`, `X-UsdtApi-Delivery-Id`).
-- **Memory & Supply-Chain Hardening:** `#![forbid(unsafe_code)]`, `#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]`, `16 KiB` body cap, `30s` request timeout, `50,000`-IP bounded token-bucket rate limiter, `SetSensitiveRequestHeadersLayer` log redaction, and `deny.toml` license/advisory enforcement.
+- **Two-Tier Config Separation:** Network bind address (`127.0.0.1:8080` default; `0.0.0.0:$PORT` PaaS fallback when `PORT` is set), secrets, exact-IP/CIDR `USDTAPI_TRUSTED_PROXIES`, and optional HTTP/HTTPS `UPSTREAM_PROXY_URL` are immutable startup environment variables (`.env.example`); operational polling, 10-stage validator thresholds, asset watchlists, storage retention, and rate limits are hot-reloadable via `/api/v1/admin/config` within compile-time hard bounds.
+- **Fail-Closed Pre-Auth Middleware:** `/api/v1/admin/*` and `/api/v1/alerts*` return `403 ADMIN_API_DISABLED` when `USDTAPI_ADMIN_API_KEY` is unset or `< 32` bytes. Constant-time Bearer verification (`subtle::ConstantTimeEq`) and per-IP failed-auth lockout (`5` failures / `60s`, bounded `10,000`-IP map, shared with token-protected `/metrics`) execute **before** request body/query extractors run.
+- **Anti-SSRF & Signed Webhooks:** Outbound alert webhooks require `https://` on port `443`, enforce WHATWG URL canonicalization blocking private/loopback/link-local/NAT64/IPv6-mapped ranges, re-validate resolved IPs at TCP connect time (`SsrfSafeDnsResolver`) to defeat DNS rebinding, and sign `"{timestamp}.{body}"` with pure-Rust **HMAC-SHA256** (`X-UsdtApi-Signature-256`, `X-UsdtApi-Timestamp`, retry-idempotent `X-UsdtApi-Delivery-Id`, `X-UsdtApi-Attempt`).
+- **Memory & Supply-Chain Hardening:** `#![forbid(unsafe_code)]`, `#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]`, `16 KiB` body cap, `30s` request timeout, `50,000`-IP bounded token-bucket rate limiter, hardened multi-header `X-Forwarded-For` parsing, `SetSensitiveRequestHeadersLayer` log redaction, and `deny.toml` + `osv-scanner` + `gitleaks` CI gates.
 
 ---
 
@@ -272,7 +279,7 @@ Every response includes `X-API-Version: 1` and `X-Request-Id`. All **34 routes**
 | [`docs/DEPLOYMENT.md`](./docs/DEPLOYMENT.md) | Production deployment & SRE runbook: Fly.io (`fly.toml`), Docker/Compose, `systemd`, Caddy/Nginx SSE, SQLite backups, HMAC verification & Prometheus alerts |
 | [`serverless/README.md`](./serverless/README.md) | Isolated serverless adapters & manifests: Google Cloud Run, AWS Lambda (`lambda_http`), and Vercel Rust (`vercel_runtime`) |
 | [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md) | System topology, per-domain immutable snapshot architecture, circuit breaker state machine, and ADRs |
-| [`docs/ERRORS.md`](./docs/ERRORS.md) | Exhaustive **RFC 9457** error catalog (`14` typed `ErrorCode` variants, causes, JSON payloads & retry policies) |
+| [`docs/ERRORS.md`](./docs/ERRORS.md) | Exhaustive **RFC 9457** error catalog (`18` typed `ErrorCode` variants, causes, JSON payloads & retry policies) |
 | [`SECURITY.md`](./SECURITY.md) | Threat model, fail-closed auth invariants, anti-SSRF rules, supply-chain policy, and vulnerability disclosure |
 
 ---

@@ -2,7 +2,7 @@
 
 [package]
 name = "usdtapi-vercel"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2024"
 rust-version = "1.89"
 description = "Vercel Rust Fluid Compute serverless adapter for usdtapi"
@@ -20,7 +20,7 @@ tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "
 tower = { version = "0.5", default-features = false, features = ["util"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt", "json"] }
-usdtapi = { path = "../..", version = "0.3.0" }
+usdtapi = { path = "../..", version = "0.3.1" }
 vercel_runtime = { version = "2.4.1", features = ["axum"] }
 
 [lints.rust]
