@@ -1499,4 +1499,68 @@ mod tests {
             );
         }
     }
+
+    #[tokio::test]
+    async fn poller_snapshot_preserves_tgju_timestamp_independently_of_later_ticks() {
+        let client_res = crate::sources::build_http_client(None);
+        assert!(client_res.is_ok());
+        let Ok(client) = client_res else {
+            return;
+        };
+
+        let settings = PollerSettings::default();
+        let TestPollerHarness { poller, .. } = build_test_poller(client, settings.clone());
+
+        let t_tgju_ok = 1_796_760_000i64;
+        let fiat = vec![TgjuAsset {
+            key: "price_dollar_rl".to_owned(),
+            symbol: "USD".to_owned(),
+            name_en: "US Dollar".to_owned(),
+            name_fa: "دلار آمریکا".to_owned(),
+            category: crate::domain::AssetCategory::Fiat,
+            price_toman: Some(291_000),
+            price_micro_toman: Some(291_000_000_000),
+            price_rial: Some(2_910_000),
+            price_usd: None,
+            unit_multiplier: 1,
+            change_val: 0,
+            change_pct: 0.0,
+            updated_time: "19:00".to_owned(),
+        }];
+
+        let mut inner = poller.inner.lock().await;
+        let gen0 = inner.asset_config_gen;
+        inner.apply_tgju_fetch(
+            Vec::new(),
+            fiat,
+            Some("\"etag-1\"".to_owned()),
+            gen0,
+            &settings.assets,
+            t_tgju_ok,
+            120,
+        );
+        let (snap_fresh, _) = inner.build_snapshot(&settings, t_tgju_ok + 30);
+        assert_eq!(snap_fresh.tgju_fetched_at_unix, Some(t_tgju_ok));
+        assert_eq!(
+            snap_fresh.domain_freshness(crate::domain::SnapshotDomain::Tgju, t_tgju_ok + 30, 180),
+            crate::domain::DataFreshness::Fresh
+        );
+
+        // Simulate subsequent TGJU failure while outer snapshot advances 10 minutes later.
+        if let Some(st) = inner.sources.get_mut(&SourceId::TgjuMarket) {
+            st.breaker.record_failure(t_tgju_ok + 600);
+            st.last_error = Some("simulated timeout".to_owned());
+        }
+        let (snap_stale, _) = inner.build_snapshot(&settings, t_tgju_ok + 600);
+        assert_eq!(snap_stale.fetched_at_unix, t_tgju_ok + 600);
+        assert_eq!(snap_stale.tgju_fetched_at_unix, Some(t_tgju_ok));
+        assert_eq!(
+            snap_stale.domain_freshness(crate::domain::SnapshotDomain::Tgju, t_tgju_ok + 600, 180),
+            crate::domain::DataFreshness::Stale
+        );
+        assert_eq!(
+            snap_stale.domain_source_status(crate::domain::SnapshotDomain::Tgju),
+            "degraded"
+        );
+    }
 }

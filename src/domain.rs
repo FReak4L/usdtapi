@@ -1178,4 +1178,107 @@ mod tests {
             Some(299_066)
         );
     }
+
+    #[test]
+    fn tgju_domain_freshness_degrades_independently_of_usdt() {
+        let now = 1_796_760_000i64;
+        let mut snap = MarketSnapshot::empty(now);
+        snap.usdt = Some(Arc::new(UsdtSnapshot {
+            fetched_at_unix: now - 5,
+            fetched_at_utc: crate::jalali::format_rfc3339_utc(now - 5),
+            fetched_at_jalali: crate::jalali::format_jalali_tehran(now - 5),
+            stats: UsdtStats {
+                quorum_ok: true,
+                quorum_tier: QuorumTier::Full,
+                volatile: false,
+                trusted_count: 4,
+                tier1_count: 4,
+                tier2_count: 0,
+                excluded_count: 0,
+                bad_bid_count: 0,
+                delayed_count: 0,
+                min_trusted_required: 3,
+                median_toman: 298_000,
+                median_rial: 2_980_000,
+                avg_toman: 298_000,
+                min_ask_toman: 297_500,
+                max_ask_toman: 298_500,
+                best_buy_toman: 297_500,
+                best_buy_exchange: "Nobitex".to_owned(),
+                best_sell_toman: Some(297_000),
+                best_sell_exchange: Some("Wallex".to_owned()),
+                spread_toman: Some(500),
+                spread_pct: Some(0.17),
+                mad_pct: 0.1,
+                band_pct: 2.5,
+                log_dispersion_bps: 10.0,
+                quorum_drift: false,
+            },
+            trusted: Vec::new(),
+            excluded: Vec::new(),
+            bad_bids: Vec::new(),
+            validators: Vec::new(),
+            arbitrage: Vec::new(),
+        }));
+
+        // Before TGJU has ever succeeded, USDT is fresh while TGJU is degraded/unavailable.
+        assert_eq!(snap.freshness(now, 180), DataFreshness::Fresh);
+        assert_eq!(
+            snap.domain_freshness(SnapshotDomain::Tgju, now, 180),
+            DataFreshness::Degraded
+        );
+        assert_eq!(
+            snap.domain_source_status(SnapshotDomain::Tgju),
+            "unavailable"
+        );
+
+        // Populate fiat with a fresh TGJU timestamp.
+        snap.fiat = Arc::from([TgjuAsset {
+            key: "price_dollar_rl".to_owned(),
+            symbol: "USD".to_owned(),
+            name_en: "US Dollar".to_owned(),
+            name_fa: "دلار آمریکا".to_owned(),
+            category: AssetCategory::Fiat,
+            price_toman: Some(291_000),
+            price_micro_toman: Some(291_000_000_000),
+            price_rial: Some(2_910_000),
+            price_usd: None,
+            unit_multiplier: 1,
+            change_val: 0,
+            change_pct: 0.0,
+            updated_time: "19:00".to_owned(),
+        }]);
+        snap.tgju_fetched_at_unix = Some(now - 60);
+        assert_eq!(
+            snap.domain_freshness(SnapshotDomain::Tgju, now, 180),
+            DataFreshness::Fresh
+        );
+        assert_eq!(
+            snap.domain_freshness(SnapshotDomain::All, now, 180),
+            DataFreshness::Fresh
+        );
+        assert_eq!(
+            snap.domain_fetched_at_unix(SnapshotDomain::Tgju),
+            Some(now - 60)
+        );
+
+        // When TGJU stops updating (>180s old), TGJU & All degrade to Stale while USDT stays Fresh.
+        snap.tgju_fetched_at_unix = Some(now - 420);
+        assert_eq!(
+            snap.domain_freshness(SnapshotDomain::Usdt, now, 180),
+            DataFreshness::Fresh
+        );
+        assert_eq!(
+            snap.domain_freshness(SnapshotDomain::Tgju, now, 180),
+            DataFreshness::Stale
+        );
+        assert_eq!(
+            snap.domain_freshness(SnapshotDomain::All, now, 180),
+            DataFreshness::Stale
+        );
+        assert_eq!(
+            snap.domain_fetched_at_unix(SnapshotDomain::All),
+            Some(now - 420)
+        );
+    }
 }
