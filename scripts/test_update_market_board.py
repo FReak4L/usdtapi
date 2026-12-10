@@ -368,5 +368,60 @@ class PartialPreservationAndDynamicBadgeTests(unittest.TestCase):
         self.assertIn("feeds-3%2F3%20live-10B981", rendered)
 
 
+class ScheduleDeduplicationAndZeroLiveGuardTests(unittest.TestCase):
+    def test_extract_last_updated_utc_parses_badge_and_handles_missing(self) -> None:
+        ts = mb.extract_last_updated_utc(PartialPreservationAndDynamicBadgeTests.SAMPLE_README)
+        self.assertEqual(ts, datetime(2026, 12, 9, 10, 33, tzinfo=UTC))
+
+        note_only = (
+            f"{mb.START_MARKER}\n"
+            "> Auto-refreshed every **4 hours** via GitHub Actions (`2026-12-10 08:51 UTC`).\n"
+            f"{mb.END_MARKER}\n"
+        )
+        self.assertEqual(mb.extract_last_updated_utc(note_only), datetime(2026, 12, 10, 8, 51, tzinfo=UTC))
+        self.assertIsNone(mb.extract_last_updated_utc("no markers here"))
+
+    def test_should_skip_recent_refresh_respects_min_interval_and_force(self) -> None:
+        last = datetime(2026, 12, 10, 8, 15, tzinfo=UTC)
+        recent_now = datetime(2026, 12, 10, 8, 37, tzinfo=UTC)  # 22 min later
+        due_now = datetime(2026, 12, 10, 12, 15, tzinfo=UTC)  # 240 min later
+
+        self.assertTrue(mb.should_skip_recent_refresh(last, recent_now, min_interval_minutes=210, force=False))
+        self.assertFalse(mb.should_skip_recent_refresh(last, due_now, min_interval_minutes=210, force=False))
+        self.assertFalse(mb.should_skip_recent_refresh(last, recent_now, min_interval_minutes=210, force=True))
+        self.assertFalse(mb.should_skip_recent_refresh(None, recent_now, min_interval_minutes=210, force=False))
+        self.assertFalse(mb.should_skip_recent_refresh(last, recent_now, min_interval_minutes=0, force=False))
+
+    def test_render_board_with_stats_reports_zero_live_feeds_when_all_cached(self) -> None:
+        existing = mb.extract_existing_sections(PartialPreservationAndDynamicBadgeTests.SAMPLE_README)
+        degraded_fiats = [
+            mb.FiatRow("USD", "US Dollar", None, 1.0),
+            mb.FiatRow("EUR", "Euro", None, 0.92),
+            mb.FiatRow("GBP", "British Pound", None, 0.77),
+            mb.FiatRow("AED", "UAE Dirham", None, 3.67),
+            mb.FiatRow("TRY", "Turkish Lira", None, 51.0),
+        ]
+        _rendered, feeds_ok = mb.render_board_with_stats(
+            degraded_fiats,
+            ["Open ER-API"],
+            [],
+            [],
+            datetime(2026, 12, 10, 12, 0, tzinfo=UTC),
+            existing_sections=existing,
+        )
+        self.assertEqual(feeds_ok, 0)
+
+    def test_parse_args_handles_min_interval_and_force(self) -> None:
+        args = mb.parse_args(["--min-interval-minutes", "210"])
+        self.assertEqual(args.min_interval_minutes, 210)
+        self.assertFalse(args.force)
+
+        args_force = mb.parse_args(["--min-interval-minutes", "210", "--force"])
+        self.assertTrue(args_force.force)
+
+        with self.assertRaises(SystemExit):
+            mb.parse_args(["--min-interval-minutes", "-5"])
+
+
 if __name__ == "__main__":
     unittest.main()
