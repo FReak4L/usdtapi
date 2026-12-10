@@ -8,10 +8,12 @@ Action finishes in seconds with minimal supply-chain surface.
 
 from __future__ import annotations
 
+import argparse
 import http.client
 import json
 import math
 import os
+import re
 import ssl
 import sys
 import time
@@ -295,7 +297,7 @@ def fetch_single_equity(ticker: str, company: str) -> EquityRow | None:
     for host in hosts:
         url = f"https://{host}/v8/finance/chart/{ticker}?interval=1d&range=5d"
         try:
-            payload = fetch_json(url, attempts=1)
+            payload = fetch_json(url, attempts=2)
             result = payload["chart"]["result"][0]
             meta = result["meta"]
             price = _parse_positive_finite(meta.get("regularMarketPrice"))
@@ -503,14 +505,60 @@ def _render_equities_section(equities: list[EquityRow]) -> str:
     return "\n".join(lines)
 
 
-def render_board(
+_BADGE_TS_RE = re.compile(
+    r"updated-(\d{4})--(\d{2})--(\d{2})%20(\d{2})%3A(\d{2})%20UTC"
+)
+_NOTE_TS_RE = re.compile(r"\(`(\d{4}-\d{2}-\d{2} \d{2}:\d{2}) UTC`\)")
+
+
+def extract_last_updated_utc(readme_text: str) -> datetime | None:
+    """Extract the last refresh UTC timestamp from the README market board block."""
+    start_idx = readme_text.find(START_MARKER)
+    end_idx = readme_text.find(END_MARKER)
+    if start_idx == -1 or end_idx == -1 or end_idx < start_idx:
+        return None
+    block = readme_text[start_idx + len(START_MARKER) : end_idx]
+
+    m_badge = _BADGE_TS_RE.search(block)
+    if m_badge:
+        y, mo, d, h, mi = (int(part) for part in m_badge.groups())
+        try:
+            return datetime(y, mo, d, h, mi, tzinfo=UTC)
+        except ValueError:
+            return None
+
+    m_note = _NOTE_TS_RE.search(block)
+    if m_note:
+        try:
+            return datetime.strptime(m_note.group(1), "%Y-%m-%d %H:%M").replace(tzinfo=UTC)
+        except ValueError:
+            return None
+
+    return None
+
+
+def should_skip_recent_refresh(
+    last_updated: datetime | None,
+    now_utc: datetime,
+    *,
+    min_interval_minutes: int,
+    force: bool = False,
+) -> bool:
+    """Return True when an automated run fires too soon after a prior refresh."""
+    if force or min_interval_minutes <= 0 or last_updated is None:
+        return False
+    age_seconds = (now_utc - last_updated).total_seconds()
+    return 0 <= age_seconds < (min_interval_minutes * 60)
+
+
+def render_board_with_stats(
     fiats: list[FiatRow],
     fiat_sources: list[str],
     cryptos: list[CryptoRow],
     equities: list[EquityRow],
     now_utc: datetime,
     existing_sections: dict[str, str] | None = None,
-) -> str:
+) -> tuple[str, int]:
     preserved = existing_sections or {}
     stamp_human = now_utc.strftime("%Y-%m-%d %H:%M UTC")
     # Escape single hyphens as `--` per Shields.io static badge syntax
@@ -627,7 +675,26 @@ def render_board(
             END_MARKER,
         ]
     )
-    return "\n".join(lines)
+    return "\n".join(lines), feeds_ok
+
+
+def render_board(
+    fiats: list[FiatRow],
+    fiat_sources: list[str],
+    cryptos: list[CryptoRow],
+    equities: list[EquityRow],
+    now_utc: datetime,
+    existing_sections: dict[str, str] | None = None,
+) -> str:
+    rendered, _feeds_ok = render_board_with_stats(
+        fiats,
+        fiat_sources,
+        cryptos,
+        equities,
+        now_utc,
+        existing_sections=existing_sections,
+    )
+    return rendered
 
 
 def update_readme(readme_path: Path, rendered_block: str) -> bool:
@@ -659,15 +726,62 @@ def write_step_summary(rendered_block: str) -> None:
         fh.write(clean + "\n")
 
 
-def main() -> int:
+def _non_negative_int(raw: str) -> int:
+    try:
+        value = int(raw)
+    except ValueError as err:
+        raise argparse.ArgumentTypeError(f"invalid integer value: {raw!r}") from err
+    if value < 0:
+        raise argparse.ArgumentTypeError("min-interval-minutes must be >= 0")
+    return value
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Refresh the Live Market Board block in README.md."
+    )
+    parser.add_argument(
+        "--min-interval-minutes",
+        type=_non_negative_int,
+        default=0,
+        help="Skip fetching/updating if README.md was refreshed less than N minutes ago (0 disables).",
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Bypass --min-interval-minutes deduplication and refresh immediately.",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
     repo_root = Path(__file__).resolve().parent.parent
     readme_path = repo_root / "README.md"
+    readme_text = readme_path.read_text(encoding="utf-8") if readme_path.exists() else ""
 
-    existing_sections = (
-        extract_existing_sections(readme_path.read_text(encoding="utf-8"))
-        if readme_path.exists()
-        else {}
-    )
+    now_utc = datetime.now(UTC)
+    last_updated = extract_last_updated_utc(readme_text) if readme_text else None
+    if should_skip_recent_refresh(
+        last_updated,
+        now_utc,
+        min_interval_minutes=args.min_interval_minutes,
+        force=args.force,
+    ):
+        age_min = int((now_utc - last_updated).total_seconds() // 60) if last_updated else 0
+        msg = (
+            f"market-board skipped=True reason=recent_refresh "
+            f"age_min={age_min} min_interval_min={args.min_interval_minutes}"
+        )
+        print(msg)
+        write_step_summary(
+            f"### Live Market Board — Skipped (Deduplicated)\n\n"
+            f"- Last updated **{age_min} min ago** (threshold `{args.min_interval_minutes} min`).\n"
+            f"- No duplicate commit created.\n"
+        )
+        return 0
+
+    existing_sections = extract_existing_sections(readme_text) if readme_text else {}
 
     fiats, fiat_sources = fetch_fiats()
     cryptos, crypto_ok = fetch_cryptos()
@@ -680,8 +794,7 @@ def main() -> int:
         )
         return 0
 
-    now_utc = datetime.now(UTC)
-    block = render_board(
+    block, feeds_ok = render_board_with_stats(
         fiats,
         fiat_sources,
         cryptos,
@@ -689,11 +802,19 @@ def main() -> int:
         now_utc,
         existing_sections=existing_sections,
     )
+    if feeds_ok == 0:
+        print(
+            "[warn] 0/3 feeds produced live upgrades over cached README; preserving existing board & timestamp",
+            file=sys.stderr,
+        )
+        return 0
+
     changed = update_readme(readme_path, block)
     write_step_summary(block)
 
     print(
-        f"market-board updated={changed} fiats={len(fiats)} cryptos={len(cryptos)} equities={len(equities)}"
+        f"market-board updated={changed} feeds_live={feeds_ok}/3 "
+        f"fiats={len(fiats)} cryptos={len(cryptos)} equities={len(equities)}"
     )
     return 0
 
