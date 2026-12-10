@@ -17,7 +17,9 @@ use reqwest::Client;
 use crate::domain::{RawExchangeQuote, SourceId, SourceTier, parse_rial_str_to_toman};
 use crate::jalali::{normalize_exchange_slug, parse_jalali_stamp, to_ascii_digits};
 #[cfg(feature = "server")]
-use crate::sources::{MAX_UPSTREAM_HTML_BYTES, SourceError, read_bounded_text};
+use crate::sources::{
+    HttpTextOutcome, MAX_UPSTREAM_HTML_BYTES, SourceError, fetch_text_with_headers_and_retry,
+};
 
 pub const TGJU_USDT_URL: &str = "https://www.tgju.org/crypto/exchanges/local/asset/usdt";
 
@@ -27,27 +29,27 @@ pub async fn fetch_tgju_usdt(
     client: &Client,
     timeout: Duration,
 ) -> Result<Vec<RawExchangeQuote>, SourceError> {
-    let res = client
-        .get(TGJU_USDT_URL)
-        .timeout(timeout)
-        .header("Accept", "text/html,application/xhtml+xml")
-        .header("Accept-Language", "fa-IR,fa;q=0.9,en;q=0.8")
-        .send()
-        .await
-        .map_err(|e| SourceError::Transport {
-            source_id: SourceId::TgjuUsdt,
-            message: e.to_string(),
-        })?;
+    let extra = [(reqwest::header::ACCEPT_LANGUAGE, "fa-IR,fa;q=0.9,en;q=0.8")];
+    let outcome = fetch_text_with_headers_and_retry(
+        client,
+        SourceId::TgjuUsdt,
+        TGJU_USDT_URL,
+        "text/html,application/xhtml+xml",
+        &extra,
+        None,
+        timeout,
+        MAX_UPSTREAM_HTML_BYTES,
+    )
+    .await?;
 
-    let status = res.status().as_u16();
-    if !res.status().is_success() {
-        return Err(SourceError::HttpStatus {
-            source_id: SourceId::TgjuUsdt,
-            status,
-        });
-    }
-
-    let html = read_bounded_text(res, SourceId::TgjuUsdt, MAX_UPSTREAM_HTML_BYTES).await?;
+    let html = match outcome {
+        HttpTextOutcome::Ok { body, .. } => body,
+        HttpTextOutcome::NotModified => {
+            return Err(SourceError::Empty {
+                source_id: SourceId::TgjuUsdt,
+            });
+        }
+    };
     let quotes = parse_tgju_usdt_html(&html);
     if quotes.is_empty() {
         return Err(SourceError::Empty {

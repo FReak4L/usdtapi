@@ -489,7 +489,7 @@ pub struct AssetsRuntimeConfig {
 }
 
 /// Current persisted [`RuntimeConfig`] schema version (incremented on additive evolutions).
-pub const CURRENT_CONFIG_SCHEMA_VERSION: u32 = 3;
+pub const CURRENT_CONFIG_SCHEMA_VERSION: u32 = 4;
 
 const fn default_config_schema_version() -> u32 {
     CURRENT_CONFIG_SCHEMA_VERSION
@@ -550,6 +550,7 @@ impl RuntimeConfig {
             self.sources.remove(&key);
         }
 
+        let pre_v4 = self.schema_version < 4;
         for id in SourceId::ALL {
             let entry = self
                 .sources
@@ -558,6 +559,12 @@ impl RuntimeConfig {
             let min_floor = id.min_poll_sec();
             if entry.poll_interval_sec < min_floor {
                 entry.poll_interval_sec = min_floor;
+            }
+            if pre_v4
+                && matches!(id, SourceId::TgjuMarket | SourceId::TgjuUsdt)
+                && entry.timeout_ms == 6_000
+            {
+                entry.timeout_ms = id.default_timeout_ms();
             }
         }
 
@@ -1324,5 +1331,30 @@ mod tests {
             make("custom_key_2", "MY_GOLD"),
         ];
         assert!(dup_cfg.validate().is_err());
+    }
+
+    #[test]
+    fn v3_to_v4_migration_upgrades_legacy_tgju_6s_timeout_but_preserves_custom() {
+        let mut legacy = RuntimeConfig {
+            schema_version: 3,
+            ..RuntimeConfig::default()
+        };
+        if let Some(m) = legacy.sources.get_mut("tgju_market") {
+            m.timeout_ms = 6_000;
+        }
+        if let Some(u) = legacy.sources.get_mut("tgju_usdt") {
+            u.timeout_ms = 20_000;
+        }
+
+        let migrated = legacy.migrate_from_persisted();
+        assert_eq!(migrated.schema_version, CURRENT_CONFIG_SCHEMA_VERSION);
+        assert_eq!(
+            migrated.sources.get("tgju_market").map(|s| s.timeout_ms),
+            Some(15_000)
+        );
+        assert_eq!(
+            migrated.sources.get("tgju_usdt").map(|s| s.timeout_ms),
+            Some(20_000)
+        );
     }
 }
