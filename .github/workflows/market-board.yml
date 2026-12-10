@@ -2,9 +2,16 @@ name: Market Board Refresh
 
 on:
   schedule:
-    # Every 4 hours (offset at :17 to avoid top-of-the-hour GitHub Actions queue spikes)
-    - cron: "17 */4 * * *"
+    # Redundant GitHub-native fallback every 4h (offset 22m after external 00/4:15 UTC clock).
+    # Deduplicated via --min-interval-minutes 210 so dual clocks never create duplicate commits.
+    - cron: "37 */4 * * *"
   workflow_dispatch:
+    inputs:
+      force:
+        description: "Bypass the 3.5h deduplication guard and force an immediate refresh"
+        required: false
+        type: boolean
+        default: true
 
 permissions: {}
 
@@ -30,15 +37,21 @@ jobs:
       - name: Fetch live snapshot, commit & push README with retry
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          FORCE_INPUT: ${{ inputs.force }}
         run: |
           set -euo pipefail
           git config user.name "Freak 4L"
           git config user.email "freakxray@proton.me"
           auth_header="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 -w0)"
+          board_args=(--min-interval-minutes 210)
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ] && [ "${FORCE_INPUT}" = "true" ]; then
+            board_args=(--force)
+          fi
           for attempt in 1 2 3; do
             git -c "http.https://github.com/.extraheader=${auth_header}" fetch origin main
             git reset --hard origin/main
-            python3 scripts/update-market-board.py
+            python3 scripts/update-market-board.py "${board_args[@]}"
             if git diff --quiet README.md; then
               echo "No market board changes to commit."
               exit 0
