@@ -309,6 +309,8 @@ struct PollerInner {
     last_good_gold: Arc<[TgjuAsset]>,
     last_good_fiat: Arc<[TgjuAsset]>,
     last_good_crypto: Arc<[CryptoAsset]>,
+    last_tgju_fetched_at_unix: Option<i64>,
+    last_crypto_fetched_at_unix: Option<i64>,
     /// Live `TON/IRT` Toman price piggybacked from Wallex (`TONTMN`) / Exir (`ton-irt`).
     last_ton_toman: Option<i64>,
     /// Cross-tick temporal memory for V5 frozen-quote, V6 velocity, V9 drift, and V10 EWMA trust.
@@ -458,6 +460,7 @@ impl PollerInner {
                 st.last_quote_count = filtered.len();
             }
             self.last_good_crypto = Arc::from(filtered);
+            self.last_crypto_fetched_at_unix = Some(finish_now);
             debug!(source = %SourceId::BinanceVision, latency_ms, "binance vision updated");
             true
         }
@@ -518,6 +521,9 @@ impl PollerInner {
         }
         if had_fiat {
             self.last_good_fiat = Arc::from(filtered_fiat);
+        }
+        if had_gold || had_fiat {
+            self.last_tgju_fetched_at_unix = Some(finish_now);
         }
         if config_changed {
             self.prune_disabled_assets(current_assets_cfg);
@@ -617,6 +623,8 @@ impl PollerInner {
             fetched_at_unix: now_unix,
             fetched_at_utc: format_rfc3339_utc(now_unix),
             fetched_at_jalali: format_jalali_tehran(now_unix),
+            tgju_fetched_at_unix: self.last_tgju_fetched_at_unix,
+            crypto_fetched_at_unix: self.last_crypto_fetched_at_unix,
             usdt: self.last_good_usdt.clone(),
             crypto: Arc::clone(&self.last_good_crypto),
             gold: Arc::clone(&self.last_good_gold),
@@ -668,6 +676,8 @@ impl MarketPoller {
                 last_good_gold: Arc::from([]),
                 last_good_fiat: Arc::from([]),
                 last_good_crypto: Arc::from([]),
+                last_tgju_fetched_at_unix: None,
+                last_crypto_fetched_at_unix: None,
                 last_ton_toman: None,
                 quality_memory: QualityMemory::new(),
                 event_ring: VecDeque::with_capacity(64),
@@ -833,6 +843,9 @@ impl MarketPoller {
                             if config_changed {
                                 st.etag = None;
                             }
+                        }
+                        if !inner.last_good_gold.is_empty() || !inner.last_good_fiat.is_empty() {
+                            inner.last_tgju_fetched_at_unix = Some(finish_now);
                         }
                         debug!(source = %id, latency_ms, config_changed, "tgju ajax 304 not modified");
                     }
@@ -1485,5 +1498,69 @@ mod tests {
                 "stale in-flight TgjuMarket poll must NOT restore ETag after config change"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn poller_snapshot_preserves_tgju_timestamp_independently_of_later_ticks() {
+        let client_res = crate::sources::build_http_client(None);
+        assert!(client_res.is_ok());
+        let Ok(client) = client_res else {
+            return;
+        };
+
+        let settings = PollerSettings::default();
+        let TestPollerHarness { poller, .. } = build_test_poller(client, settings.clone());
+
+        let t_tgju_ok = 1_796_760_000i64;
+        let fiat = vec![TgjuAsset {
+            key: "price_dollar_rl".to_owned(),
+            symbol: "USD".to_owned(),
+            name_en: "US Dollar".to_owned(),
+            name_fa: "دلار آمریکا".to_owned(),
+            category: crate::domain::AssetCategory::Fiat,
+            price_toman: Some(291_000),
+            price_micro_toman: Some(291_000_000_000),
+            price_rial: Some(2_910_000),
+            price_usd: None,
+            unit_multiplier: 1,
+            change_val: 0,
+            change_pct: 0.0,
+            updated_time: "19:00".to_owned(),
+        }];
+
+        let mut inner = poller.inner.lock().await;
+        let gen0 = inner.asset_config_gen;
+        inner.apply_tgju_fetch(
+            Vec::new(),
+            fiat,
+            Some("\"etag-1\"".to_owned()),
+            gen0,
+            &settings.assets,
+            t_tgju_ok,
+            120,
+        );
+        let (snap_fresh, _) = inner.build_snapshot(&settings, t_tgju_ok + 30);
+        assert_eq!(snap_fresh.tgju_fetched_at_unix, Some(t_tgju_ok));
+        assert_eq!(
+            snap_fresh.domain_freshness(crate::domain::SnapshotDomain::Tgju, t_tgju_ok + 30, 180),
+            crate::domain::DataFreshness::Fresh
+        );
+
+        // Simulate subsequent TGJU failure while outer snapshot advances 10 minutes later.
+        if let Some(st) = inner.sources.get_mut(&SourceId::TgjuMarket) {
+            st.breaker.record_failure(t_tgju_ok + 600);
+            st.last_error = Some("simulated timeout".to_owned());
+        }
+        let (snap_stale, _) = inner.build_snapshot(&settings, t_tgju_ok + 600);
+        assert_eq!(snap_stale.fetched_at_unix, t_tgju_ok + 600);
+        assert_eq!(snap_stale.tgju_fetched_at_unix, Some(t_tgju_ok));
+        assert_eq!(
+            snap_stale.domain_freshness(crate::domain::SnapshotDomain::Tgju, t_tgju_ok + 600, 180),
+            crate::domain::DataFreshness::Stale
+        );
+        assert_eq!(
+            snap_stale.domain_source_status(crate::domain::SnapshotDomain::Tgju),
+            "degraded"
+        );
     }
 }

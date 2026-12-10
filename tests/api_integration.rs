@@ -105,6 +105,8 @@ fn build_test_app_full(
         fetched_at_unix: now,
         fetched_at_utc: format_rfc3339_utc(now),
         fetched_at_jalali: format_jalali_tehran(now),
+        tgju_fetched_at_unix: Some(now),
+        crypto_fetched_at_unix: Some(now),
         usdt: Some(Arc::new(usdt_snap)),
         crypto: Arc::from([CryptoAsset {
             symbol: "BTC".to_owned(),
@@ -956,4 +958,152 @@ async fn flexible_v1_endpoints_assets_batch_validators_arbitrage_csv_and_api_ver
     .unwrap();
     assert!(csv_txt.starts_with("day_gregorian,day_jalali,open_toman"));
     assert!(csv_txt.contains("298000"));
+}
+
+#[tokio::test]
+async fn fiat_and_market_endpoints_report_domain_scoped_staleness_independently_of_usdt() {
+    let (app, _store, _metrics, _shutdown_tx, snapshot_tx) = build_test_app_full(None);
+    let now = now_unix_secs();
+
+    // Mutate snapshot so USDT stays fresh (now - 5s) while TGJU stopped updating 10 minutes ago.
+    let mut stale_snap = (*snapshot_tx.borrow()).as_ref().clone();
+    stale_snap.tgju_fetched_at_unix = Some(now - 600);
+    stale_snap.tgju_version += 1;
+    let mut sources = stale_snap.sources.to_vec();
+    sources.push(SourceHealth {
+        id: SourceId::TgjuMarket,
+        tier: SourceTier::MarketFeed,
+        enabled: true,
+        poll_interval_sec: 120,
+        timeout_ms: 15_000,
+        circuit_state: CircuitState::Closed,
+        consecutive_failures: 2,
+        last_success_unix: Some(now - 600),
+        last_success_utc: Some(format_rfc3339_utc(now - 600)),
+        last_error: Some("HTTP transport error for tgju_market: timeout".to_owned()),
+        last_latency_ms: Some(15_000),
+        last_quote_count: 37,
+        etag_hits: 0,
+        next_retry_unix: None,
+    });
+    stale_snap.sources = Arc::from(sources);
+    snapshot_tx.send(Arc::new(stale_snap)).unwrap();
+
+    // 1. /api/v1/usdt remains FRESH despite TGJU staleness.
+    let usdt_res = app
+        .clone()
+        .oneshot(Request::get("/api/v1/usdt").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(usdt_res.status(), StatusCode::OK);
+    assert_eq!(
+        usdt_res
+            .headers()
+            .get("x-data-freshness")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "fresh"
+    );
+    let usdt_json = read_json(usdt_res).await;
+    assert_eq!(usdt_json["meta"]["freshness"], "fresh");
+    assert!(usdt_json["meta"]["age_sec"].as_i64().unwrap() < 60);
+
+    // 2. /api/v1/markets/fiat, /markets/gold, /markets/fiat/USD, /assets?category=fiat, and /markets all report STALE + accurate age_sec.
+    for path in [
+        "/api/v1/markets/fiat",
+        "/api/v1/markets/gold",
+        "/api/v1/markets/fiat/USD",
+        "/api/v1/assets?category=fiat",
+        "/api/v1/markets",
+    ] {
+        let res = app
+            .clone()
+            .oneshot(Request::get(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK, "failed on {path}");
+        assert_eq!(
+            res.headers()
+                .get("x-data-freshness")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "stale",
+            "expected X-Data-Freshness: stale on {path}"
+        );
+        assert_eq!(
+            res.headers()
+                .get(header::CACHE_CONTROL)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "no-cache",
+            "expected Cache-Control: no-cache on {path}"
+        );
+        let age_hdr: i64 = res
+            .headers()
+            .get(header::AGE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(
+            age_hdr >= 595,
+            "expected Age >= 595 on {path}, got {age_hdr}"
+        );
+        let body = read_json(res).await;
+        assert_eq!(
+            body["meta"]["freshness"], "stale",
+            "meta.freshness on {path}"
+        );
+        assert!(
+            body["meta"]["age_sec"].as_i64().unwrap() >= 595,
+            "meta.age_sec on {path}"
+        );
+        assert_eq!(
+            body["meta"]["source_status"], "degraded",
+            "meta.source_status on {path}"
+        );
+    }
+
+    // 3. Once TGJU recovers, /api/v1/markets/fiat immediately flips back to fresh & ok.
+    let mut recovered_snap = (*snapshot_tx.borrow()).as_ref().clone();
+    recovered_snap.tgju_fetched_at_unix = Some(now - 5);
+    recovered_snap.tgju_version += 1;
+    let mut rec_sources = recovered_snap.sources.to_vec();
+    if let Some(st) = rec_sources
+        .iter_mut()
+        .find(|s| s.id == SourceId::TgjuMarket)
+    {
+        st.consecutive_failures = 0;
+        st.last_error = None;
+        st.last_success_unix = Some(now - 5);
+    }
+    recovered_snap.sources = Arc::from(rec_sources);
+    snapshot_tx.send(Arc::new(recovered_snap)).unwrap();
+
+    let fiat_ok = app
+        .oneshot(
+            Request::get("/api/v1/markets/fiat")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fiat_ok.status(), StatusCode::OK);
+    assert_eq!(
+        fiat_ok
+            .headers()
+            .get("x-data-freshness")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "fresh"
+    );
+    let fiat_ok_json = read_json(fiat_ok).await;
+    assert_eq!(fiat_ok_json["meta"]["freshness"], "fresh");
+    assert_eq!(fiat_ok_json["meta"]["source_status"], "ok");
+    assert!(fiat_ok_json["meta"]["age_sec"].as_i64().unwrap() < 30);
 }

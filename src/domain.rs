@@ -240,7 +240,7 @@ pub const SOURCE_SPECS: &[SourceSpec] = &[
         reference_url: "https://www.tgju.org/profile/crypto-tether-irr",
         default_poll_sec: 120,
         min_poll_sec: 30,
-        default_timeout_ms: 6_000,
+        default_timeout_ms: 15_000,
         max_bytes: 2 * 1024 * 1024,
         supports_etag: false,
         has_upstream_timestamp: true,
@@ -255,7 +255,7 @@ pub const SOURCE_SPECS: &[SourceSpec] = &[
         reference_url: "https://www.tgju.org/",
         default_poll_sec: 120,
         min_poll_sec: 30,
-        default_timeout_ms: 6_000,
+        default_timeout_ms: 15_000,
         max_bytes: 2 * 1024 * 1024,
         supports_etag: true,
         has_upstream_timestamp: true,
@@ -684,6 +684,17 @@ impl DataFreshness {
             Self::Degraded => "degraded",
         }
     }
+
+    /// Combine two freshness states, preserving the more severe degradation
+    /// (`Degraded` > `Stale` > `Fresh`).
+    #[must_use]
+    pub const fn combine(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Degraded, _) | (_, Self::Degraded) => Self::Degraded,
+            (Self::Stale, _) | (_, Self::Stale) => Self::Stale,
+            (Self::Fresh, Self::Fresh) => Self::Fresh,
+        }
+    }
 }
 
 /// Runtime health status for a single upstream source connector.
@@ -740,6 +751,12 @@ pub struct MarketSnapshot {
     pub fetched_at_unix: i64,
     pub fetched_at_utc: String,
     pub fetched_at_jalali: String,
+    /// Last Unix timestamp when `tgju_market` (`call.tgju.org/ajax.json`) returned 200 or 304.
+    #[serde(default)]
+    pub tgju_fetched_at_unix: Option<i64>,
+    /// Last Unix timestamp when `binance_vision` completed a clean full fetch.
+    #[serde(default)]
+    pub crypto_fetched_at_unix: Option<i64>,
     pub usdt: Option<Arc<UsdtSnapshot>>,
     pub crypto: Arc<[CryptoAsset]>,
     pub gold: Arc<[TgjuAsset]>,
@@ -758,6 +775,8 @@ impl MarketSnapshot {
             fetched_at_unix: now_unix,
             fetched_at_utc: crate::jalali::format_rfc3339_utc(now_unix),
             fetched_at_jalali: crate::jalali::format_jalali_tehran(now_unix),
+            tgju_fetched_at_unix: None,
+            crypto_fetched_at_unix: None,
             usdt: None,
             crypto: Arc::from([]),
             gold: Arc::from([]),
@@ -766,19 +785,189 @@ impl MarketSnapshot {
         }
     }
 
-    /// Compute current data freshness given `now_unix` and stale threshold seconds.
-    pub fn freshness(&self, now_unix: i64, max_fresh_age_sec: i64) -> DataFreshness {
-        let Some(ref usdt) = self.usdt else {
-            return DataFreshness::Degraded;
-        };
-        if !usdt.stats.quorum_ok {
-            return DataFreshness::Degraded;
+    fn source_health(&self, id: SourceId) -> Option<&SourceHealth> {
+        self.sources.iter().find(|s| s.id == id)
+    }
+
+    /// Return the effective last-verified Unix timestamp for the requested [`SnapshotDomain`].
+    ///
+    /// For [`SnapshotDomain::All`], returns the oldest active domain timestamp so unified
+    /// market views never mask a stale upstream feed behind a fresher one.
+    pub fn domain_fetched_at_unix(&self, domain: SnapshotDomain) -> Option<i64> {
+        match domain {
+            SnapshotDomain::Usdt => self.usdt.as_ref().map(|u| u.fetched_at_unix),
+            SnapshotDomain::Tgju => self.tgju_fetched_at_unix.or_else(|| {
+                self.source_health(SourceId::TgjuMarket)
+                    .and_then(|s| s.last_success_unix)
+            }),
+            SnapshotDomain::Crypto => self.crypto_fetched_at_unix.or_else(|| {
+                self.source_health(SourceId::BinanceVision)
+                    .and_then(|s| s.last_success_unix)
+            }),
+            SnapshotDomain::All => {
+                let usdt_ts = self.domain_fetched_at_unix(SnapshotDomain::Usdt);
+                let tgju_ts = if !self.gold.is_empty()
+                    || !self.fiat.is_empty()
+                    || self.tgju_fetched_at_unix.is_some()
+                {
+                    self.domain_fetched_at_unix(SnapshotDomain::Tgju)
+                } else {
+                    None
+                };
+                let crypto_ts = if !self.crypto.is_empty() || self.crypto_fetched_at_unix.is_some()
+                {
+                    self.domain_fetched_at_unix(SnapshotDomain::Crypto)
+                } else {
+                    None
+                };
+                [usdt_ts, tgju_ts, crypto_ts].into_iter().flatten().min()
+            }
         }
-        let age = now_unix.saturating_sub(usdt.fetched_at_unix);
-        if age > max_fresh_age_sec {
-            DataFreshness::Stale
-        } else {
-            DataFreshness::Fresh
+    }
+
+    /// Compute current USDT data freshness given `now_unix` and stale threshold seconds.
+    pub fn freshness(&self, now_unix: i64, max_fresh_age_sec: i64) -> DataFreshness {
+        self.domain_freshness(SnapshotDomain::Usdt, now_unix, max_fresh_age_sec)
+    }
+
+    /// Compute domain-scoped data freshness so TGJU (Gold/Fiat) and Crypto staleness
+    /// degrades independently of USDT polling.
+    pub fn domain_freshness(
+        &self,
+        domain: SnapshotDomain,
+        now_unix: i64,
+        max_fresh_age_sec: i64,
+    ) -> DataFreshness {
+        match domain {
+            SnapshotDomain::Usdt => {
+                let Some(ref usdt) = self.usdt else {
+                    return DataFreshness::Degraded;
+                };
+                if !usdt.stats.quorum_ok {
+                    return DataFreshness::Degraded;
+                }
+                if now_unix.saturating_sub(usdt.fetched_at_unix) > max_fresh_age_sec {
+                    DataFreshness::Stale
+                } else {
+                    DataFreshness::Fresh
+                }
+            }
+            SnapshotDomain::Tgju => {
+                if self.gold.is_empty() && self.fiat.is_empty() {
+                    return DataFreshness::Degraded;
+                }
+                let Some(ts) = self.domain_fetched_at_unix(SnapshotDomain::Tgju) else {
+                    return DataFreshness::Degraded;
+                };
+                if now_unix.saturating_sub(ts) > max_fresh_age_sec {
+                    DataFreshness::Stale
+                } else {
+                    DataFreshness::Fresh
+                }
+            }
+            SnapshotDomain::Crypto => {
+                if self.crypto.is_empty() {
+                    return DataFreshness::Degraded;
+                }
+                let Some(ts) = self.domain_fetched_at_unix(SnapshotDomain::Crypto) else {
+                    return DataFreshness::Degraded;
+                };
+                if now_unix.saturating_sub(ts) > max_fresh_age_sec {
+                    DataFreshness::Stale
+                } else {
+                    DataFreshness::Fresh
+                }
+            }
+            SnapshotDomain::All => {
+                let mut worst =
+                    self.domain_freshness(SnapshotDomain::Usdt, now_unix, max_fresh_age_sec);
+                if !self.gold.is_empty()
+                    || !self.fiat.is_empty()
+                    || self.tgju_fetched_at_unix.is_some()
+                {
+                    worst = worst.combine(self.domain_freshness(
+                        SnapshotDomain::Tgju,
+                        now_unix,
+                        max_fresh_age_sec,
+                    ));
+                }
+                if !self.crypto.is_empty() || self.crypto_fetched_at_unix.is_some() {
+                    worst = worst.combine(self.domain_freshness(
+                        SnapshotDomain::Crypto,
+                        now_unix,
+                        max_fresh_age_sec,
+                    ));
+                }
+                worst
+            }
+        }
+    }
+
+    /// Compute domain-scoped `X-Source-Status` / `meta.source_status` string
+    /// (`"ok" | "partial" | "degraded" | "unavailable"`).
+    pub fn domain_source_status(&self, domain: SnapshotDomain) -> &'static str {
+        const fn severity(status: &str) -> u8 {
+            match status.as_bytes() {
+                b"ok" => 0,
+                b"partial" => 1,
+                b"degraded" => 2,
+                _ => 3,
+            }
+        }
+
+        match domain {
+            SnapshotDomain::Usdt => self
+                .usdt
+                .as_ref()
+                .map_or("unavailable", |u| u.stats.quorum_tier.as_header_str()),
+            SnapshotDomain::Tgju => {
+                if self.gold.is_empty() && self.fiat.is_empty() {
+                    return "unavailable";
+                }
+                if self.source_health(SourceId::TgjuMarket).is_some_and(|s| {
+                    s.circuit_state == CircuitState::Open || s.consecutive_failures > 0
+                }) || self.domain_fetched_at_unix(SnapshotDomain::Tgju).is_none()
+                {
+                    "degraded"
+                } else {
+                    "ok"
+                }
+            }
+            SnapshotDomain::Crypto => {
+                if self.crypto.is_empty() {
+                    return "unavailable";
+                }
+                match self.source_health(SourceId::BinanceVision) {
+                    Some(s) if s.circuit_state == CircuitState::Open => "degraded",
+                    Some(s) if s.consecutive_failures > 0 => "partial",
+                    _ if self
+                        .domain_fetched_at_unix(SnapshotDomain::Crypto)
+                        .is_none() =>
+                    {
+                        "degraded"
+                    }
+                    _ => "ok",
+                }
+            }
+            SnapshotDomain::All => {
+                let mut worst = self.domain_source_status(SnapshotDomain::Usdt);
+                if !self.gold.is_empty()
+                    || !self.fiat.is_empty()
+                    || self.tgju_fetched_at_unix.is_some()
+                {
+                    let tgju = self.domain_source_status(SnapshotDomain::Tgju);
+                    if severity(tgju) > severity(worst) {
+                        worst = tgju;
+                    }
+                }
+                if !self.crypto.is_empty() || self.crypto_fetched_at_unix.is_some() {
+                    let crypto = self.domain_source_status(SnapshotDomain::Crypto);
+                    if severity(crypto) > severity(worst) {
+                        worst = crypto;
+                    }
+                }
+                worst
+            }
         }
     }
 
@@ -987,6 +1176,109 @@ mod tests {
         assert_eq!(
             parse_whole_int_str("299066.0000000000000000"),
             Some(299_066)
+        );
+    }
+
+    #[test]
+    fn tgju_domain_freshness_degrades_independently_of_usdt() {
+        let now = 1_796_760_000i64;
+        let mut snap = MarketSnapshot::empty(now);
+        snap.usdt = Some(Arc::new(UsdtSnapshot {
+            fetched_at_unix: now - 5,
+            fetched_at_utc: crate::jalali::format_rfc3339_utc(now - 5),
+            fetched_at_jalali: crate::jalali::format_jalali_tehran(now - 5),
+            stats: UsdtStats {
+                quorum_ok: true,
+                quorum_tier: QuorumTier::Full,
+                volatile: false,
+                trusted_count: 4,
+                tier1_count: 4,
+                tier2_count: 0,
+                excluded_count: 0,
+                bad_bid_count: 0,
+                delayed_count: 0,
+                min_trusted_required: 3,
+                median_toman: 298_000,
+                median_rial: 2_980_000,
+                avg_toman: 298_000,
+                min_ask_toman: 297_500,
+                max_ask_toman: 298_500,
+                best_buy_toman: 297_500,
+                best_buy_exchange: "Nobitex".to_owned(),
+                best_sell_toman: Some(297_000),
+                best_sell_exchange: Some("Wallex".to_owned()),
+                spread_toman: Some(500),
+                spread_pct: Some(0.17),
+                mad_pct: 0.1,
+                band_pct: 2.5,
+                log_dispersion_bps: 10.0,
+                quorum_drift: false,
+            },
+            trusted: Vec::new(),
+            excluded: Vec::new(),
+            bad_bids: Vec::new(),
+            validators: Vec::new(),
+            arbitrage: Vec::new(),
+        }));
+
+        // Before TGJU has ever succeeded, USDT is fresh while TGJU is degraded/unavailable.
+        assert_eq!(snap.freshness(now, 180), DataFreshness::Fresh);
+        assert_eq!(
+            snap.domain_freshness(SnapshotDomain::Tgju, now, 180),
+            DataFreshness::Degraded
+        );
+        assert_eq!(
+            snap.domain_source_status(SnapshotDomain::Tgju),
+            "unavailable"
+        );
+
+        // Populate fiat with a fresh TGJU timestamp.
+        snap.fiat = Arc::from([TgjuAsset {
+            key: "price_dollar_rl".to_owned(),
+            symbol: "USD".to_owned(),
+            name_en: "US Dollar".to_owned(),
+            name_fa: "دلار آمریکا".to_owned(),
+            category: AssetCategory::Fiat,
+            price_toman: Some(291_000),
+            price_micro_toman: Some(291_000_000_000),
+            price_rial: Some(2_910_000),
+            price_usd: None,
+            unit_multiplier: 1,
+            change_val: 0,
+            change_pct: 0.0,
+            updated_time: "19:00".to_owned(),
+        }]);
+        snap.tgju_fetched_at_unix = Some(now - 60);
+        assert_eq!(
+            snap.domain_freshness(SnapshotDomain::Tgju, now, 180),
+            DataFreshness::Fresh
+        );
+        assert_eq!(
+            snap.domain_freshness(SnapshotDomain::All, now, 180),
+            DataFreshness::Fresh
+        );
+        assert_eq!(
+            snap.domain_fetched_at_unix(SnapshotDomain::Tgju),
+            Some(now - 60)
+        );
+
+        // When TGJU stops updating (>180s old), TGJU & All degrade to Stale while USDT stays Fresh.
+        snap.tgju_fetched_at_unix = Some(now - 420);
+        assert_eq!(
+            snap.domain_freshness(SnapshotDomain::Usdt, now, 180),
+            DataFreshness::Fresh
+        );
+        assert_eq!(
+            snap.domain_freshness(SnapshotDomain::Tgju, now, 180),
+            DataFreshness::Stale
+        );
+        assert_eq!(
+            snap.domain_freshness(SnapshotDomain::All, now, 180),
+            DataFreshness::Stale
+        );
+        assert_eq!(
+            snap.domain_fetched_at_unix(SnapshotDomain::All),
+            Some(now - 420)
         );
     }
 }

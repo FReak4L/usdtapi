@@ -75,17 +75,70 @@ pub enum SourcePayload {
     },
 }
 
+/// Format a `reqwest::Error` with its root-cause chain and timeout/decode classification
+/// so body read timeouts and premature EOFs are never hidden behind an opaque message.
+#[cfg(feature = "server")]
+pub(crate) fn format_transport_error(err: &reqwest::Error) -> String {
+    use std::error::Error as _;
+
+    let mut msg = err.to_string();
+    let mut tags = Vec::new();
+    if err.is_timeout() {
+        tags.push("timeout");
+    }
+    if err.is_connect() {
+        tags.push("connect");
+    }
+    if err.is_body() {
+        tags.push("body");
+    }
+    if err.is_decode() {
+        tags.push("decode");
+    }
+
+    let mut causes = Vec::new();
+    let mut current = err.source();
+    for _ in 0..4 {
+        let Some(src) = current else {
+            break;
+        };
+        let part = src.to_string();
+        if !part.is_empty() && !msg.contains(&part) && !causes.contains(&part) {
+            causes.push(part);
+        }
+        current = src.source();
+    }
+
+    if !tags.is_empty() || !causes.is_empty() {
+        msg.push_str(" [");
+        if !tags.is_empty() {
+            msg.push_str(&tags.join(","));
+            if !causes.is_empty() {
+                msg.push_str(": ");
+            }
+        }
+        if !causes.is_empty() {
+            msg.push_str(&causes.join(" -> "));
+        }
+        msg.push(']');
+    }
+    msg
+}
+
 /// Build the shared pure-`rustls` `reqwest::Client`.
 ///
 /// Disables automatic HTTP redirects (`Policy::none()`) to eliminate redirect-based SSRF,
+/// caps idle connection pooling to avoid half-closed upstream keep-alive sockets on 120s feeds,
 /// and honors optional `UPSTREAM_PROXY_URL` exclusively from process environment.
 #[cfg(feature = "server")]
 pub fn build_http_client(upstream_proxy_url: Option<&str>) -> Result<Client, String> {
     let mut builder = Client::builder()
         .user_agent(USER_AGENT)
-        .connect_timeout(Duration::from_secs(4))
-        .timeout(Duration::from_secs(10))
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(30))
         .pool_max_idle_per_host(4)
+        .pool_idle_timeout(Duration::from_secs(30))
+        .tcp_keepalive(Duration::from_secs(30))
         .gzip(true)
         .redirect(reqwest::redirect::Policy::none());
 
@@ -124,7 +177,7 @@ pub async fn read_bounded_text(
     let mut buf = Vec::with_capacity(max_bytes.min(64 * 1024));
     while let Some(chunk) = res.chunk().await.map_err(|e| SourceError::Transport {
         source_id,
-        message: e.to_string(),
+        message: format_transport_error(&e),
     })? {
         if buf.len().saturating_add(chunk.len()) > max_bytes {
             return Err(SourceError::ResponseTooLarge {
@@ -150,8 +203,8 @@ pub enum HttpTextOutcome {
 
 /// Unified HTTP GET runner for declarative connectors:
 /// - Applies `Accept` + optional `If-None-Match` (`304 Not Modified`).
-/// - Performs 1 short backoff retry on transient `502`/`503`/`504` responses while
-///   strictly honoring the total `timeout` budget.
+/// - Performs 1 short backoff retry on transient connect errors, `502`/`503`/`504` responses,
+///   or mid-body transport/decode resets while strictly honoring the total `timeout` budget.
 /// - Enforces [`read_bounded_text`] byte cap to defeat decompression bombs.
 #[cfg(feature = "server")]
 pub async fn fetch_text_with_retry(
@@ -159,6 +212,33 @@ pub async fn fetch_text_with_retry(
     source_id: SourceId,
     url: &str,
     accept: &str,
+    etag: Option<&str>,
+    timeout: Duration,
+    max_bytes: usize,
+) -> Result<HttpTextOutcome, SourceError> {
+    fetch_text_with_headers_and_retry(
+        client,
+        source_id,
+        url,
+        accept,
+        &[],
+        etag,
+        timeout,
+        max_bytes,
+    )
+    .await
+}
+
+/// Variant of [`fetch_text_with_retry`] accepting additional static request headers
+/// (e.g. `Accept-Language` for localized HTML endpoints).
+#[cfg(feature = "server")]
+#[allow(clippy::too_many_arguments)]
+pub async fn fetch_text_with_headers_and_retry(
+    client: &Client,
+    source_id: SourceId,
+    url: &str,
+    accept: &str,
+    extra_headers: &[(reqwest::header::HeaderName, &str)],
     etag: Option<&str>,
     timeout: Duration,
     max_bytes: usize,
@@ -178,6 +258,9 @@ pub async fn fetch_text_with_retry(
             .get(url)
             .header(reqwest::header::ACCEPT, accept)
             .timeout(remaining);
+        for (name, value) in extra_headers {
+            req = req.header(name, *value);
+        }
         if let Some(tag) = etag {
             req = req.header(reqwest::header::IF_NONE_MATCH, tag);
         }
@@ -185,7 +268,8 @@ pub async fn fetch_text_with_retry(
         let res = match req.send().await {
             Ok(r) => r,
             Err(e) => {
-                if attempt == 0 && e.is_connect() {
+                let retryable = e.is_connect() || (e.is_request() && !e.is_timeout());
+                if attempt == 0 && retryable {
                     let pause = Duration::from_millis(200);
                     if deadline.saturating_duration_since(tokio::time::Instant::now()) > pause {
                         tokio::time::sleep(pause).await;
@@ -194,7 +278,7 @@ pub async fn fetch_text_with_retry(
                 }
                 return Err(SourceError::Transport {
                     source_id,
-                    message: e.to_string(),
+                    message: format_transport_error(&e),
                 });
             }
         };
@@ -219,11 +303,28 @@ pub async fn fetch_text_with_retry(
             .get(reqwest::header::ETAG)
             .and_then(|v| v.to_str().ok())
             .map(ToOwned::to_owned);
-        let body = read_bounded_text(res, source_id, max_bytes).await?;
-        return Ok(HttpTextOutcome::Ok {
-            body,
-            etag: next_etag,
-        });
+        match read_bounded_text(res, source_id, max_bytes).await {
+            Ok(body) => {
+                return Ok(HttpTextOutcome::Ok {
+                    body,
+                    etag: next_etag,
+                });
+            }
+            Err(err @ SourceError::Transport { .. }) if attempt == 0 => {
+                // Retry once on transient mid-body transport/decode failure (e.g. stale
+                // keep-alive socket EOF or HTTP/2 stream reset) if sufficient budget remains.
+                let pause = Duration::from_millis(250);
+                let min_budget_for_body_retry = Duration::from_secs(2);
+                if deadline.saturating_duration_since(tokio::time::Instant::now())
+                    > min_budget_for_body_retry
+                {
+                    tokio::time::sleep(pause).await;
+                    continue;
+                }
+                return Err(err);
+            }
+            Err(err) => return Err(err),
+        }
     }
 
     Err(SourceError::Transport {
@@ -268,5 +369,137 @@ pub async fn fetch_source(
                 quotes: out.quotes,
                 ton_toman: out.ton_toman,
             }),
+    }
+}
+
+#[cfg(all(test, feature = "server"))]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn fetch_text_with_retry_recovers_from_truncated_first_body() {
+        let listener = match tokio::net::TcpListener::bind("127.0.0.1:0").await {
+            Ok(l) => l,
+            Err(e) => {
+                assert!(e.to_string().is_empty(), "failed to bind test server: {e}");
+                return;
+            }
+        };
+        let Ok(addr) = listener.local_addr() else {
+            return;
+        };
+
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_srv = Arc::clone(&attempts);
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut req_buf = [0u8; 1024];
+                let _ = sock.read(&mut req_buf).await;
+                let n = attempts_srv.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    // Advertise 500 bytes, write only 10 bytes, then close -> triggers body decode/EOF error.
+                    let _ = sock
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 500\r\nConnection: close\r\n\r\n{\"partial\":",
+                        )
+                        .await;
+                } else {
+                    let body = r#"{"current":{"price_dollar_rl":{"p":"2910000"}}}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nETag: \"v2\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let Ok(client) = build_http_client(None) else {
+            server.abort();
+            return;
+        };
+        let url = format!("http://{addr}/ajax.json");
+        let outcome = fetch_text_with_retry(
+            &client,
+            SourceId::TgjuMarket,
+            &url,
+            "application/json",
+            None,
+            Duration::from_secs(6),
+            MAX_UPSTREAM_JSON_BYTES,
+        )
+        .await;
+        server.abort();
+
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert!(matches!(
+            outcome,
+            Ok(HttpTextOutcome::Ok { ref body, ref etag })
+                if body.contains("price_dollar_rl") && etag.as_deref() == Some("\"v2\"")
+        ));
+    }
+
+    #[tokio::test]
+    async fn fetch_text_with_retry_surfaces_timeout_detail_on_body_stall() {
+        let listener = match tokio::net::TcpListener::bind("127.0.0.1:0").await {
+            Ok(l) => l,
+            Err(e) => {
+                assert!(e.to_string().is_empty(), "failed to bind test server: {e}");
+                return;
+            }
+        };
+        let Ok(addr) = listener.local_addr() else {
+            return;
+        };
+
+        let server = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut req_buf = [0u8; 1024];
+                let _ = sock.read(&mut req_buf).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n{\"slow\":")
+                    .await;
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        });
+
+        let Ok(client) = build_http_client(None) else {
+            server.abort();
+            return;
+        };
+        let url = format!("http://{addr}/ajax.json");
+        let err = fetch_text_with_retry(
+            &client,
+            SourceId::TgjuMarket,
+            &url,
+            "application/json",
+            None,
+            Duration::from_millis(350),
+            MAX_UPSTREAM_JSON_BYTES,
+        )
+        .await;
+        server.abort();
+
+        match err {
+            Err(SourceError::Transport { message, .. }) => {
+                assert!(
+                    message.contains("timeout") || message.contains("timed out"),
+                    "expected timeout diagnostic detail in error message, got: {message}"
+                );
+            }
+            other => {
+                assert!(
+                    other.is_err(),
+                    "expected Transport timeout error, got: {other:?}"
+                );
+            }
+        }
     }
 }
