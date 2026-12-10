@@ -399,6 +399,8 @@ mod tests {
             fetched_at_unix: now,
             fetched_at_utc: format_rfc3339_utc(now),
             fetched_at_jalali: format_jalali_tehran(now),
+            tgju_fetched_at_unix: None,
+            crypto_fetched_at_unix: None,
             usdt: Some(Arc::new(usdt_snap)),
             crypto: Arc::from([]),
             gold: Arc::from([]),

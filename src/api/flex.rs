@@ -14,7 +14,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::api::AppState;
 use crate::api::error::{ApiError, ApiJson, ApiPath, ApiQuery, ErrorCode};
-use crate::api::handlers::{ResponseMeta, build_meta, json_with_scoped_etag, request_trace_id};
+use crate::api::handlers::{
+    ResponseMeta, build_meta, build_meta_for_domain, json_with_scoped_etag, request_trace_id,
+};
 use crate::catalog::CatalogCategory;
 use crate::convert::{ConversionMetric, ConversionResult, ConvertError, convert_assets};
 use crate::domain::{AssetCategory, MarketSnapshot, SnapshotDomain};
@@ -350,6 +352,29 @@ pub async fn get_assets(
         has_more: bool,
     }
 
+    let domain = match cat_filter.as_deref() {
+        Some(cats)
+            if !cats.is_empty() && cats.iter().all(|c| *c == CatalogCategory::Stablecoin) =>
+        {
+            SnapshotDomain::Usdt
+        }
+        Some(cats) if !cats.is_empty() && cats.iter().all(|c| *c == CatalogCategory::Crypto) => {
+            SnapshotDomain::Crypto
+        }
+        Some(cats)
+            if !cats.is_empty()
+                && cats.iter().all(|c| {
+                    matches!(
+                        c,
+                        CatalogCategory::Gold | CatalogCategory::Coin | CatalogCategory::Fiat
+                    )
+                }) =>
+        {
+            SnapshotDomain::Tgju
+        }
+        _ => SnapshotDomain::All,
+    };
+
     if let Some(ref fields) = selected_fields {
         let projected = project_asset_fields(&page, fields);
         #[derive(Serialize)]
@@ -360,7 +385,7 @@ pub async fn get_assets(
             assets: Vec<serde_json::Value>,
         }
         let body = ProjectedAssetsResponse {
-            meta: build_meta(&snap, &cfg),
+            meta: build_meta_for_domain(&snap, &cfg, domain),
             unit: unit.as_str(),
             pagination: Pagination {
                 total,
@@ -372,7 +397,7 @@ pub async fn get_assets(
         };
         Ok(json_with_scoped_etag(
             &scope,
-            SnapshotDomain::All,
+            domain,
             &req_headers,
             &snap,
             &cfg,
@@ -387,7 +412,7 @@ pub async fn get_assets(
             assets: Vec<UnifiedAsset>,
         }
         let body = AssetsResponse {
-            meta: build_meta(&snap, &cfg),
+            meta: build_meta_for_domain(&snap, &cfg, domain),
             unit: unit.as_str(),
             pagination: Pagination {
                 total,
@@ -399,7 +424,7 @@ pub async fn get_assets(
         };
         Ok(json_with_scoped_etag(
             &scope,
-            SnapshotDomain::All,
+            domain,
             &req_headers,
             &snap,
             &cfg,
@@ -489,7 +514,7 @@ pub async fn get_market_asset(
         unit.as_str()
     );
     let body = SingleAssetResponse {
-        meta: build_meta(&snap, &cfg),
+        meta: build_meta_for_domain(&snap, &cfg, domain),
         asset: found,
     };
     Ok(json_with_scoped_etag(

@@ -59,21 +59,27 @@ pub struct ResponseMeta {
     pub disclaimer: &'static str,
 }
 
-fn effective_usdt_timestamp(snap: &MarketSnapshot) -> i64 {
-    snap.usdt
-        .as_ref()
-        .map_or(snap.fetched_at_unix, |u| u.fetched_at_unix)
+fn effective_domain_timestamp(snap: &MarketSnapshot, domain: SnapshotDomain) -> i64 {
+    snap.domain_fetched_at_unix(domain)
+        .unwrap_or(snap.fetched_at_unix)
 }
 
 pub(crate) fn build_meta(snap: &MarketSnapshot, cfg: &RuntimeConfig) -> ResponseMeta {
+    build_meta_for_domain(snap, cfg, SnapshotDomain::Usdt)
+}
+
+pub(crate) fn build_meta_for_domain(
+    snap: &MarketSnapshot,
+    cfg: &RuntimeConfig,
+    domain: SnapshotDomain,
+) -> ResponseMeta {
     let now = now_unix_secs();
-    let ts = effective_usdt_timestamp(snap);
+    let ts = effective_domain_timestamp(snap, domain);
     let age_sec = now.saturating_sub(ts).max(0);
-    let freshness = snap.freshness(now, cfg.http.max_fresh_age_sec).as_str();
-    let source_status = snap
-        .usdt
-        .as_ref()
-        .map_or("unavailable", |u| u.stats.quorum_tier.as_header_str());
+    let freshness = snap
+        .domain_freshness(domain, now, cfg.http.max_fresh_age_sec)
+        .as_str();
+    let source_status = snap.domain_source_status(domain);
 
     ResponseMeta {
         version: snap.version,
@@ -125,13 +131,14 @@ fn scoped_weak_etag(
 fn attach_cache_and_freshness_headers(
     headers: &mut HeaderMap,
     etag: &str,
+    domain: SnapshotDomain,
     snap: &MarketSnapshot,
     cfg: &RuntimeConfig,
 ) {
     let now = now_unix_secs();
-    let ts = effective_usdt_timestamp(snap);
+    let ts = effective_domain_timestamp(snap, domain);
     let age = now.saturating_sub(ts).max(0);
-    let freshness_enum = snap.freshness(now, cfg.http.max_fresh_age_sec);
+    let freshness_enum = snap.domain_freshness(domain, now, cfg.http.max_fresh_age_sec);
     let cc = if freshness_enum == DataFreshness::Fresh {
         format!(
             "public, max-age={}, stale-while-revalidate={}",
@@ -140,10 +147,7 @@ fn attach_cache_and_freshness_headers(
     } else {
         "no-cache".to_owned()
     };
-    let src_status = snap
-        .usdt
-        .as_ref()
-        .map_or("unavailable", |u| u.stats.quorum_tier.as_header_str());
+    let src_status = snap.domain_source_status(domain);
 
     if let Ok(v) = HeaderValue::from_str(etag) {
         headers.insert(header::ETAG, v);
@@ -186,12 +190,12 @@ pub(crate) fn json_with_scoped_etag<T: Serialize>(
     let etag = scoped_weak_etag(scope, domain, snap, cfg);
     if etag_matches(req_headers, &etag) {
         let mut res = StatusCode::NOT_MODIFIED.into_response();
-        attach_cache_and_freshness_headers(res.headers_mut(), &etag, snap, cfg);
+        attach_cache_and_freshness_headers(res.headers_mut(), &etag, domain, snap, cfg);
         return res;
     }
 
     let mut res = Json(payload).into_response();
-    attach_cache_and_freshness_headers(res.headers_mut(), &etag, snap, cfg);
+    attach_cache_and_freshness_headers(res.headers_mut(), &etag, domain, snap, cfg);
     res
 }
 
@@ -543,7 +547,7 @@ pub async fn get_markets(State(state): State<AppState>, req_headers: HeaderMap) 
     }
 
     let body = MarketsResponse {
-        meta: build_meta(&snap, &cfg),
+        meta: build_meta_for_domain(&snap, &cfg, SnapshotDomain::All),
         usdt: snap.usdt.as_ref().map(|u| &u.stats),
         crypto: &snap.crypto,
         gold: &snap.gold,
@@ -570,7 +574,7 @@ pub async fn get_markets_crypto(State(state): State<AppState>, req_headers: Head
         assets: &'a [crate::domain::CryptoAsset],
     }
     let body = CryptoResponse {
-        meta: build_meta(&snap, &cfg),
+        meta: build_meta_for_domain(&snap, &cfg, SnapshotDomain::Crypto),
         assets: &snap.crypto,
     };
     json_with_scoped_etag(
@@ -594,7 +598,7 @@ pub async fn get_markets_gold(State(state): State<AppState>, req_headers: Header
         assets: &'a [crate::domain::TgjuAsset],
     }
     let body = GoldResponse {
-        meta: build_meta(&snap, &cfg),
+        meta: build_meta_for_domain(&snap, &cfg, SnapshotDomain::Tgju),
         assets: &snap.gold,
     };
     json_with_scoped_etag(
@@ -618,7 +622,7 @@ pub async fn get_markets_fiat(State(state): State<AppState>, req_headers: Header
         assets: &'a [crate::domain::TgjuAsset],
     }
     let body = FiatResponse {
-        meta: build_meta(&snap, &cfg),
+        meta: build_meta_for_domain(&snap, &cfg, SnapshotDomain::Tgju),
         assets: &snap.fiat,
     };
     json_with_scoped_etag(

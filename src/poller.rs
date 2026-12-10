@@ -309,6 +309,8 @@ struct PollerInner {
     last_good_gold: Arc<[TgjuAsset]>,
     last_good_fiat: Arc<[TgjuAsset]>,
     last_good_crypto: Arc<[CryptoAsset]>,
+    last_tgju_fetched_at_unix: Option<i64>,
+    last_crypto_fetched_at_unix: Option<i64>,
     /// Live `TON/IRT` Toman price piggybacked from Wallex (`TONTMN`) / Exir (`ton-irt`).
     last_ton_toman: Option<i64>,
     /// Cross-tick temporal memory for V5 frozen-quote, V6 velocity, V9 drift, and V10 EWMA trust.
@@ -458,6 +460,7 @@ impl PollerInner {
                 st.last_quote_count = filtered.len();
             }
             self.last_good_crypto = Arc::from(filtered);
+            self.last_crypto_fetched_at_unix = Some(finish_now);
             debug!(source = %SourceId::BinanceVision, latency_ms, "binance vision updated");
             true
         }
@@ -518,6 +521,9 @@ impl PollerInner {
         }
         if had_fiat {
             self.last_good_fiat = Arc::from(filtered_fiat);
+        }
+        if had_gold || had_fiat {
+            self.last_tgju_fetched_at_unix = Some(finish_now);
         }
         if config_changed {
             self.prune_disabled_assets(current_assets_cfg);
@@ -617,6 +623,8 @@ impl PollerInner {
             fetched_at_unix: now_unix,
             fetched_at_utc: format_rfc3339_utc(now_unix),
             fetched_at_jalali: format_jalali_tehran(now_unix),
+            tgju_fetched_at_unix: self.last_tgju_fetched_at_unix,
+            crypto_fetched_at_unix: self.last_crypto_fetched_at_unix,
             usdt: self.last_good_usdt.clone(),
             crypto: Arc::clone(&self.last_good_crypto),
             gold: Arc::clone(&self.last_good_gold),
@@ -668,6 +676,8 @@ impl MarketPoller {
                 last_good_gold: Arc::from([]),
                 last_good_fiat: Arc::from([]),
                 last_good_crypto: Arc::from([]),
+                last_tgju_fetched_at_unix: None,
+                last_crypto_fetched_at_unix: None,
                 last_ton_toman: None,
                 quality_memory: QualityMemory::new(),
                 event_ring: VecDeque::with_capacity(64),
@@ -833,6 +843,9 @@ impl MarketPoller {
                             if config_changed {
                                 st.etag = None;
                             }
+                        }
+                        if !inner.last_good_gold.is_empty() || !inner.last_good_fiat.is_empty() {
+                            inner.last_tgju_fetched_at_unix = Some(finish_now);
                         }
                         debug!(source = %id, latency_ms, config_changed, "tgju ajax 304 not modified");
                     }
