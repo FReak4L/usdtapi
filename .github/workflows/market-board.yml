@@ -48,21 +48,38 @@ jobs:
           if [ "${EVENT_NAME}" = "workflow_dispatch" ] && [ "${FORCE_INPUT}" = "true" ]; then
             board_args=(--force)
           fi
+          git -c "http.https://github.com/.extraheader=${auth_header}" fetch origin main
+          git reset --hard origin/main
+          python3 scripts/update-market-board.py "${board_args[@]}"
+          if git diff --quiet README.md; then
+            echo "No market board changes to commit."
+            exit 0
+          fi
+          git add README.md
+          git commit -m "chore(market-board): refresh live 5 fiats, 10 cryptos & 5 equities"
+
           for attempt in 1 2 3; do
-            git -c "http.https://github.com/.extraheader=${auth_header}" fetch origin main
-            git reset --hard origin/main
-            python3 scripts/update-market-board.py "${board_args[@]}"
-            if git diff --quiet README.md; then
-              echo "No market board changes to commit."
-              exit 0
-            fi
-            git add README.md
-            git commit -m "chore(market-board): refresh live 5 fiats, 10 cryptos & 5 equities"
             if git -c "http.https://github.com/.extraheader=${auth_header}" push origin HEAD:main; then
               exit 0
             fi
-            echo "Push race detected on attempt ${attempt}/3; retrying..." >&2
+            if [ "${attempt}" -eq 3 ]; then
+              break
+            fi
+            echo "Push race detected on attempt ${attempt}/3; rebasing without re-scraping..." >&2
             sleep 3
+            git -c "http.https://github.com/.extraheader=${auth_header}" fetch origin main
+            if ! git rebase origin/main; then
+              echo "README conflict during rebase; aborting and checking refreshed origin/main..." >&2
+              git rebase --abort
+              git reset --hard origin/main
+              python3 scripts/update-market-board.py "${board_args[@]}"
+              if git diff --quiet README.md; then
+                echo "No market board changes needed after sibling update."
+                exit 0
+              fi
+              git add README.md
+              git commit -m "chore(market-board): refresh live 5 fiats, 10 cryptos & 5 equities"
+            fi
           done
           echo "Failed to push market board update after 3 attempts." >&2
           exit 1
