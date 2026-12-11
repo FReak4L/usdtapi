@@ -27,7 +27,7 @@
 
 ## Live Market Board
 
-![Updated](https://img.shields.io/badge/updated-2026--12--11%2016%3A15%20UTC-0F172A?style=flat-square) ![Cadence](https://img.shields.io/badge/refresh-every%204h-10B981?style=flat-square) ![Coverage](https://img.shields.io/badge/coverage-5%20fiats%20%C2%B7%2010%20cryptos%20%C2%B7%205%20equities-334155?style=flat-square) ![Feeds](https://img.shields.io/badge/feeds-3%2F3%20live-10B981?style=flat-square)
+![Updated](https://img.shields.io/badge/updated-2026--12--11%2020%3A15%20UTC-0F172A?style=flat-square) ![Cadence](https://img.shields.io/badge/refresh-every%204h-10B981?style=flat-square) ![Coverage](https://img.shields.io/badge/coverage-5%20fiats%20%C2%B7%2010%20cryptos%20%C2%B7%205%20equities-334155?style=flat-square) ![Feeds](https://img.shields.io/badge/feeds-3%2F3%20live-10B981?style=flat-square)
 
 ### Fiat Currencies (5)
 
@@ -43,29 +43,29 @@
 
 | Asset | Price (USD) | 24h Change | 24h Range | 24h Volume |
 |---|---:|---:|---:|---:|
-| **Bitcoin** `BTC` | **`$46,711.53`** | `▼ -1.56%` | `$45,649.23` – `$47,757.00` | `$1.36B` |
-| **Ethereum** `ETH` | **`$1,441.77`** | `▼ -1.54%` | `$1,411.77` – `$1,479.50` | `$415.0M` |
-| **Solana** `SOL` | **`$57.18`** | `▼ -3.46%` | `$55.96` – `$59.65` | `$182.9M` |
-| **BNB** `BNB` | **`$441.53`** | `▼ -0.54%` | `$433.10` – `$446.60` | `$56.9M` |
-| **XRP** `XRP` | **`$0.7695`** | `▼ -3.46%` | `$0.7604` – `$0.8011` | `$77.5M` |
-| **Dogecoin** `DOGE` | **`$0.04677`** | `▼ -2.34%` | `$0.04594` – `$0.04830` | `$21.4M` |
-| **Cardano** `ADA` | **`$0.1245`** | `▼ -3.04%` | `$0.1223` – `$0.1289` | `$9.2M` |
-| **TRON** `TRX` | **`$0.2688`** | `▼ -0.89%` | `$0.2674` – `$0.2714` | `$35.3M` |
-| **Chainlink** `LINK` | **`$7.07`** | `▼ -3.52%` | `$6.91` – `$7.38` | `$12.0M` |
-| **Avalanche** `AVAX` | **`$5.64`** | `▼ -0.42%` | `$5.52` – `$5.74` | `$5.8M` |
+| **Bitcoin** `BTC` | **`$46,516.39`** | `▼ -2.08%` | `$45,649.23` – `$47,610.79` | `$1.34B` |
+| **Ethereum** `ETH` | **`$1,436.84`** | `▼ -2.42%` | `$1,411.77` – `$1,474.97` | `$401.7M` |
+| **Solana** `SOL` | **`$56.06`** | `▼ -5.48%` | `$55.96` – `$59.40` | `$224.4M` |
+| **BNB** `BNB` | **`$442.34`** | `▼ -0.47%` | `$433.10` – `$445.99` | `$58.0M` |
+| **XRP** `XRP` | **`$0.7672`** | `▼ -3.58%` | `$0.7604` – `$0.7963` | `$88.1M` |
+| **Dogecoin** `DOGE` | **`$0.04685`** | `▼ -2.19%` | `$0.04594` – `$0.04798` | `$21.8M` |
+| **Cardano** `ADA` | **`$0.1245`** | `▼ -2.20%` | `$0.1223` – `$0.1273` | `$10.0M` |
+| **TRON** `TRX` | **`$0.2687`** | `▼ -0.48%` | `$0.2674` – `$0.2704` | `$38.0M` |
+| **Chainlink** `LINK` | **`$7.12`** | `▼ -2.65%` | `$6.91` – `$7.32` | `$13.1M` |
+| **Avalanche** `AVAX` | **`$5.63`** | `▼ -1.59%` | `$5.52` – `$5.73` | `$5.6M` |
 
 ### Global Equities (5)
 
 | Company | Ticker | Price (USD) | Day Change | Day Range |
 |---|---:|---:|---:|---:|
-| **Apple** | `AAPL` | **`$340.23`** | `▼ -0.35%` | `$338.22` – `$342.35` |
-| **NVIDIA** | `NVDA` | **`$126.01`** | `▲ +0.35%` | `$123.88` – `$126.48` |
-| **Microsoft** | `MSFT` | **`$441.69`** | `▲ +0.02%` | `$435.70` – `$442.49` |
-| **Alphabet** | `GOOGL` | **`$266.76`** | `▼ -1.92%` | `$262.07` – `$269.40` |
-| **Amazon** | `AMZN` | **`$254.51`** | `▲ +1.85%` | `$250.60` – `$255.90` |
+| **Apple** | `AAPL` | **`$339.30`** | `▼ -0.62%` | `$338.22` – `$342.35` |
+| **NVIDIA** | `NVDA` | **`$127.89`** | `▲ +1.85%` | `$123.88` – `$128.92` |
+| **Microsoft** | `MSFT` | **`$440.90`** | `▼ -0.16%` | `$435.70` – `$443.25` |
+| **Alphabet** | `GOOGL` | **`$267.68`** | `▼ -1.58%` | `$262.07` – `$269.72` |
+| **Amazon** | `AMZN` | **`$251.86`** | `▲ +0.79%` | `$250.60` – `$255.90` |
 
 > [!NOTE]
-> Auto-refreshed every **4 hours** via GitHub Actions (`2026-12-11 16:15 UTC`). Sources: Fiat (TGJU + Open ER-API) · Crypto (Binance Vision) · Equities (Yahoo Finance). Informational snapshot only; not financial advice.
+> Auto-refreshed every **4 hours** via GitHub Actions (`2026-12-11 20:15 UTC`). Sources: Fiat (TGJU + Open ER-API) · Crypto (Binance Vision) · Equities (Yahoo Finance). Informational snapshot only; not financial advice.
 
 <!-- market-board:end -->
 
