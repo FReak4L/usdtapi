@@ -27,7 +27,7 @@
 
 ## Live Market Board
 
-![Updated](https://img.shields.io/badge/updated-2026--12--11%2012%3A16%20UTC-0F172A?style=flat-square) ![Cadence](https://img.shields.io/badge/refresh-every%204h-10B981?style=flat-square) ![Coverage](https://img.shields.io/badge/coverage-5%20fiats%20%C2%B7%2010%20cryptos%20%C2%B7%205%20equities-334155?style=flat-square) ![Feeds](https://img.shields.io/badge/feeds-3%2F3%20live-10B981?style=flat-square)
+![Updated](https://img.shields.io/badge/updated-2026--12--11%2016%3A15%20UTC-0F172A?style=flat-square) ![Cadence](https://img.shields.io/badge/refresh-every%204h-10B981?style=flat-square) ![Coverage](https://img.shields.io/badge/coverage-5%20fiats%20%C2%B7%2010%20cryptos%20%C2%B7%205%20equities-334155?style=flat-square) ![Feeds](https://img.shields.io/badge/feeds-3%2F3%20live-10B981?style=flat-square)
 
 ### Fiat Currencies (5)
 
@@ -43,29 +43,29 @@
 
 | Asset | Price (USD) | 24h Change | 24h Range | 24h Volume |
 |---|---:|---:|---:|---:|
-| **Bitcoin** `BTC` | **`$46,853.23`** | `▼ -2.98%` | `$46,211.53` – `$48,823.55` | `$1.36B` |
-| **Ethereum** `ETH` | **`$1,456.08`** | `▼ -1.20%` | `$1,429.01` – `$1,494.52` | `$425.0M` |
-| **Solana** `SOL` | **`$57.45`** | `▼ -4.11%` | `$56.58` – `$60.87` | `$175.5M` |
-| **BNB** `BNB` | **`$442.40`** | `▼ -1.08%` | `$436.20` – `$453.33` | `$53.0M` |
-| **XRP** `XRP` | **`$0.7782`** | `▼ -3.08%` | `$0.7730` – `$0.8144` | `$79.3M` |
-| **Dogecoin** `DOGE` | **`$0.04726`** | `▼ -2.27%` | `$0.04663` – `$0.04914` | `$23.3M` |
-| **Cardano** `ADA` | **`$0.1254`** | `▼ -3.61%` | `$0.1233` – `$0.1308` | `$9.8M` |
-| **TRON** `TRX` | **`$0.2698`** | `▼ -0.59%` | `$0.2674` – `$0.2716` | `$31.9M` |
-| **Chainlink** `LINK` | **`$7.08`** | `▼ -4.04%` | `$6.97` – `$7.53` | `$12.6M` |
-| **Avalanche** `AVAX` | **`$5.63`** | `▼ -1.52%` | `$5.53` – `$5.83` | `$7.5M` |
+| **Bitcoin** `BTC` | **`$46,711.53`** | `▼ -1.56%` | `$45,649.23` – `$47,757.00` | `$1.36B` |
+| **Ethereum** `ETH` | **`$1,441.77`** | `▼ -1.54%` | `$1,411.77` – `$1,479.50` | `$415.0M` |
+| **Solana** `SOL` | **`$57.18`** | `▼ -3.46%` | `$55.96` – `$59.65` | `$182.9M` |
+| **BNB** `BNB` | **`$441.53`** | `▼ -0.54%` | `$433.10` – `$446.60` | `$56.9M` |
+| **XRP** `XRP` | **`$0.7695`** | `▼ -3.46%` | `$0.7604` – `$0.8011` | `$77.5M` |
+| **Dogecoin** `DOGE` | **`$0.04677`** | `▼ -2.34%` | `$0.04594` – `$0.04830` | `$21.4M` |
+| **Cardano** `ADA` | **`$0.1245`** | `▼ -3.04%` | `$0.1223` – `$0.1289` | `$9.2M` |
+| **TRON** `TRX` | **`$0.2688`** | `▼ -0.89%` | `$0.2674` – `$0.2714` | `$35.3M` |
+| **Chainlink** `LINK` | **`$7.07`** | `▼ -3.52%` | `$6.91` – `$7.38` | `$12.0M` |
+| **Avalanche** `AVAX` | **`$5.64`** | `▼ -0.42%` | `$5.52` – `$5.74` | `$5.8M` |
 
 ### Global Equities (5)
 
 | Company | Ticker | Price (USD) | Day Change | Day Range |
 |---|---:|---:|---:|---:|
-| **Apple** | `AAPL` | **`$341.43`** | `▼ -3.08%` | `$340.91` – `$351.78` |
-| **NVIDIA** | `NVDA` | **`$125.57`** | `▼ -5.46%` | `$125.08` – `$132.89` |
-| **Microsoft** | `MSFT` | **`$441.60`** | `▼ -3.56%` | `$440.85` – `$463.36` |
-| **Alphabet** | `GOOGL` | **`$271.98`** | `▼ -3.74%` | `$270.56` – `$282.29` |
-| **Amazon** | `AMZN` | **`$249.89`** | `▼ -2.97%` | `$249.19` – `$258.53` |
+| **Apple** | `AAPL` | **`$340.23`** | `▼ -0.35%` | `$338.22` – `$342.35` |
+| **NVIDIA** | `NVDA` | **`$126.01`** | `▲ +0.35%` | `$123.88` – `$126.48` |
+| **Microsoft** | `MSFT` | **`$441.69`** | `▲ +0.02%` | `$435.70` – `$442.49` |
+| **Alphabet** | `GOOGL` | **`$266.76`** | `▼ -1.92%` | `$262.07` – `$269.40` |
+| **Amazon** | `AMZN` | **`$254.51`** | `▲ +1.85%` | `$250.60` – `$255.90` |
 
 > [!NOTE]
-> Auto-refreshed every **4 hours** via GitHub Actions (`2026-12-11 12:16 UTC`). Sources: Fiat (TGJU + Open ER-API) · Crypto (Binance Vision) · Equities (Yahoo Finance). Informational snapshot only; not financial advice.
+> Auto-refreshed every **4 hours** via GitHub Actions (`2026-12-11 16:15 UTC`). Sources: Fiat (TGJU + Open ER-API) · Crypto (Binance Vision) · Equities (Yahoo Finance). Informational snapshot only; not financial advice.
 
 <!-- market-board:end -->
 
