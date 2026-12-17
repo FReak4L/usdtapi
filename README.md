@@ -27,32 +27,32 @@
 
 ## Live Market Board
 
-![Updated](https://img.shields.io/badge/updated-2026--12--17%2004%3A15%20UTC-0F172A?style=flat-square) ![Cadence](https://img.shields.io/badge/refresh-every%204h-10B981?style=flat-square) ![Coverage](https://img.shields.io/badge/coverage-5%20fiats%20%C2%B7%2010%20cryptos%20%C2%B7%205%20equities-334155?style=flat-square) ![Feeds](https://img.shields.io/badge/feeds-3%2F3%20live-10B981?style=flat-square)
+![Updated](https://img.shields.io/badge/updated-2026--12--17%2008%3A16%20UTC-0F172A?style=flat-square) ![Cadence](https://img.shields.io/badge/refresh-every%204h-10B981?style=flat-square) ![Coverage](https://img.shields.io/badge/coverage-5%20fiats%20%C2%B7%2010%20cryptos%20%C2%B7%205%20equities-334155?style=flat-square) ![Feeds](https://img.shields.io/badge/feeds-3%2F3%20live-10B981?style=flat-square)
 
 ### Fiat Currencies (5)
 
 | Currency | Code | Iran Free Market (IRT) | Global FX (per 1 USD) |
 |---|---:|---:|---:|
-| **US Dollar** | `USD` | **`287,500`** | `1.0000` (Base) |
-| **Euro** | `EUR` | **`309,240`** | `0.9353` EUR |
-| **British Pound** | `GBP` | **`368,170`** | `0.7834` GBP |
-| **UAE Dirham** | `AED` | **`78,877`** | `3.6725` AED |
-| **Turkish Lira** | `TRY` | **`5,640`** | `51.3102` TRY |
+| **US Dollar** | `USD` | **`287,800`** | `1.0000` (Base) |
+| **Euro** | `EUR` | **`311,450`** | `0.9353` EUR |
+| **British Pound** | `GBP` | **`371,380`** | `0.7834` GBP |
+| **UAE Dirham** | `AED` | **`79,364`** | `3.6725` AED |
+| **Turkish Lira** | `TRY` | **`5,670`** | `51.3102` TRY |
 
 ### Top Cryptocurrencies (10)
 
 | Asset | Price (USD) | 24h Change | 24h Range | 24h Volume |
 |---|---:|---:|---:|---:|
-| **Bitcoin** `BTC` | **`$44,982.66`** | `▼ -0.26%` | `$42,507.00` – `$45,363.00` | `$1.55B` |
-| **Ethereum** `ETH` | **`$1,394.93`** | `▼ -0.96%` | `$1,304.55` – `$1,414.79` | `$527.2M` |
-| **Solana** `SOL` | **`$55.42`** | `▼ -1.02%` | `$52.97` – `$56.22` | `$148.6M` |
-| **BNB** `BNB` | **`$433.47`** | `▼ -0.42%` | `$416.11` – `$437.00` | `$55.6M` |
-| **XRP** `XRP` | **`$0.7442`** | `▼ -0.44%` | `$0.7152` – `$0.7502` | `$72.1M` |
-| **Dogecoin** `DOGE` | **`$0.04490`** | `▼ -0.09%` | `$0.04260` – `$0.04505` | `$24.3M` |
-| **Cardano** `ADA` | **`$0.1218`** | `▼ -0.33%` | `$0.1169` – `$0.1224` | `$14.6M` |
-| **TRON** `TRX` | **`$0.2799`** | `▼ -0.18%` | `$0.2787` – `$0.2831` | `$35.9M` |
-| **Chainlink** `LINK` | **`$7.26`** | `▲ +3.02%` | `$6.71` – `$7.28` | `$12.6M` |
-| **Avalanche** `AVAX` | **`$5.80`** | `▲ +3.53%` | `$5.44` – `$5.84` | `$8.6M` |
+| **Bitcoin** `BTC` | **`$45,219.52`** | `▲ +1.84%` | `$42,507.00` – `$45,363.00` | `$1.49B` |
+| **Ethereum** `ETH` | **`$1,409.97`** | `▲ +1.59%` | `$1,304.55` – `$1,411.39` | `$528.4M` |
+| **Solana** `SOL` | **`$56.36`** | `▲ +1.19%` | `$52.97` – `$56.40` | `$144.4M` |
+| **BNB** `BNB` | **`$434.60`** | `▲ +1.07%` | `$416.11` – `$437.00` | `$54.5M` |
+| **XRP** `XRP` | **`$0.7591`** | `▲ +1.93%` | `$0.7152` – `$0.7592` | `$77.6M` |
+| **Dogecoin** `DOGE` | **`$0.04587`** | `▲ +3.24%` | `$0.04260` – `$0.04592` | `$23.6M` |
+| **Cardano** `ADA` | **`$0.1255`** | `▲ +3.55%` | `$0.1169` – `$0.1256` | `$17.1M` |
+| **TRON** `TRX` | **`$0.2795`** | `▼ -1.13%` | `$0.2787` – `$0.2831` | `$33.3M` |
+| **Chainlink** `LINK` | **`$7.40`** | `▲ +5.52%` | `$6.71` – `$7.42` | `$13.5M` |
+| **Avalanche** `AVAX` | **`$5.90`** | `▲ +4.52%` | `$5.44` – `$5.90` | `$7.9M` |
 
 ### Global Equities (5)
 
@@ -65,7 +65,7 @@
 | **Amazon** | `AMZN` | **`$250.29`** | `▼ -0.23%` | `$245.56` – `$251.01` |
 
 > [!NOTE]
-> Auto-refreshed every **4 hours** via GitHub Actions (`2026-12-17 04:15 UTC`). Sources: Fiat (TGJU + Open ER-API) · Crypto (Binance Vision) · Equities (Yahoo Finance). Informational snapshot only; not financial advice.
+> Auto-refreshed every **4 hours** via GitHub Actions (`2026-12-17 08:16 UTC`). Sources: Fiat (TGJU + Open ER-API) · Crypto (Binance Vision) · Equities (Yahoo Finance). Informational snapshot only; not financial advice.
 
 <!-- market-board:end -->
 
